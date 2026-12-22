@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>GenerativeArtStudio</AssemblyName>
+    <RootNamespace>DesktopApp</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <Product>Generative Art Studio</Product>
+    <Description>100% Local Native Windows Generative Art &amp; 3D Point Cloud Studio</Description>
+  </PropertyGroup>
+
+</Project>
