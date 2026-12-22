@@ -1,4 +1,10 @@
-import type { ColorModeId, EngineModeSpec, GenerationParams, StudioPreset } from "../types/studio.ts";
+import type {
+  ColorModeId,
+  EngineModeSpec,
+  GenerationParams,
+  PixelPaletteId,
+  StudioPreset,
+} from "../types/studio.ts";
 
 export const SHOWCASE_IMAGES = {
   heroPortrait: "/src/assets/images/hero_generative_portrait_1797972782008.jpg",
@@ -9,6 +15,59 @@ export const SHOWCASE_IMAGES = {
 } as const;
 
 export const DEFAULT_ASCII_RAMP = "@#%*+=-:. ";
+
+export const PIXEL_PALETTES: Array<{
+  id: PixelPaletteId;
+  label: string;
+  swatches: string[];
+  colors: string[] | null;
+}> = [
+  {
+    id: "original",
+    label: "Original Full Color",
+    swatches: ["#3B82F6", "#10B981", "#F59E0B", "#EF4444"],
+    colors: null,
+  },
+  {
+    id: "gameboy",
+    label: "GameBoy 4-Color",
+    swatches: ["#0F380F", "#306230", "#8BAC0F", "#9BBC0F"],
+    colors: ["#0F380F", "#306230", "#8BAC0F", "#9BBC0F"],
+  },
+  {
+    id: "grayscale",
+    label: "Grayscale",
+    swatches: ["#111317", "#525866", "#A3AAB8", "#F1F3F5"],
+    colors: null,
+  },
+  {
+    id: "pico8",
+    label: "Pico-8 (16-Color)",
+    swatches: ["#000000", "#FF004D", "#00E436", "#29ADFF"],
+    colors: [
+      "#000000", "#1D2B53", "#7E2553", "#008751",
+      "#AB5236", "#5F574F", "#C2C3C7", "#FFF1E8",
+      "#FF004D", "#FFA300", "#FFEC27", "#00E436",
+      "#29ADFF", "#83769C", "#FF77A8", "#FFCCAA",
+    ],
+  },
+  {
+    id: "cyber-neon",
+    label: "Cyber Neon",
+    swatches: ["#090A14", "#A855F7", "#EC4899", "#22D3EE"],
+    colors: [
+      "#090A14", "#1A103C", "#4C1D95", "#A855F7",
+      "#EC4899", "#F43F5E", "#06B6D4", "#22D3EE",
+      "#FDE047", "#F8FAFC",
+    ],
+  },
+  {
+    id: "custom",
+    label: "Custom Color Count",
+    swatches: ["#1E293B", "#60A5FA", "#E2E8F0", "#F97316"],
+    colors: null,
+  },
+];
 
 export const ENGINE_MODES: EngineModeSpec[] = [
   {
@@ -255,6 +314,22 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       colorMode: "terminal-green",
     },
   },
+  {
+    id: "pixel-art",
+    name: "Pixel Art / Retro Mosaic",
+    shortLabel: "8-Bit & Dither",
+    algorithmName: "Box-Averaged Pixelation + Palette Quantization & Dithering",
+    description:
+      "Downsamples photographs into crisp nearest-neighbor pixel mosaics with classic retro palettes (GameBoy, Pico-8, Cyber Neon, Median-Cut Custom), Bayer/Floyd-Steinberg dithering, transparent cutout support, and run-length merged SVG export.",
+    bestFor: "Portraits, game avatars, stickers, retro posters",
+    defaults: {
+      strength: 1,
+      detailLevel: 72,
+      lineDensity: 75,
+      structuralPreservation: 80,
+      colorMode: "full-spectral",
+    },
+  },
 ];
 
 export function getPresetById(id: StudioPreset["id"]): StudioPreset {
@@ -293,6 +368,15 @@ export function createDefaultParams(): GenerationParams {
     asciiGridSize: 10,
     asciiChars: DEFAULT_ASCII_RAMP,
     asciiContrast: 1.25,
+    pixelSize: 10,
+    pixelPalette: "pico8",
+    pixelColorCount: 12,
+    pixelDithering: "bayer",
+    pixelGridLines: false,
+    pixelGridWidth: 1,
+    pixelGridColor: "#0C0E12",
+    pixelBgMode: "transparent",
+    pixelBgColor: "#0C0E12",
     customNote: "",
   };
 }

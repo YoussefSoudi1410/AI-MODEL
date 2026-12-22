@@ -159,7 +159,8 @@ export async function exportImageDataUrl(
   filename: string,
   format: "png" | "jpeg",
   quality = 0.94,
-  scaleMultiplier = 1
+  scaleMultiplier = 1,
+  nearestNeighbor = false
 ): Promise<void> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
@@ -174,8 +175,10 @@ export async function exportImageDataUrl(
   canvas.height = Math.max(1, Math.round(img.naturalHeight * scaleMultiplier));
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Canvas context unavailable.");
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
+  ctx.imageSmoothingEnabled = !nearestNeighbor;
+  if (!nearestNeighbor) {
+    ctx.imageSmoothingQuality = "high";
+  }
 
   if (format === "jpeg") {
     ctx.fillStyle = "#0C0E12";

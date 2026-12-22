@@ -23,6 +23,9 @@ import type {
   GenerationParams,
   MaskBuffer,
   OutputResolution,
+  PixelBgMode,
+  PixelDitherMode,
+  PixelPaletteId,
   PresetId,
   SourceImageMeta,
   StudioSettings,
@@ -32,6 +35,7 @@ import {
   COLOR_MODES,
   DEFAULT_ASCII_RAMP,
   ENGINE_MODES,
+  PIXEL_PALETTES,
   SHOWCASE_IMAGES,
   STUDIO_PRESETS,
   generateRandomSeed,
@@ -451,7 +455,8 @@ export function WorkspacePage({
         `${baseName}_${params.presetId}_${params.outputResolution}_${params.seed}`,
         format,
         settings.jpegQuality,
-        scale
+        scale,
+        params.presetId === "pixel-art"
       );
       showNotice(`Exported ${Math.round(res.width * scale)}×${Math.round(res.height * scale)} ${format.toUpperCase()}`);
     } catch (err) {
@@ -889,7 +894,22 @@ export function WorkspacePage({
                 />
               </div>
             ) : (
-              <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg border border-white/[0.08] bg-[#0B0D11]">
+              <div
+                className="flex h-full w-full items-center justify-center overflow-hidden rounded-lg border border-white/[0.08] bg-[#0B0D11]"
+                style={
+                  params.presetId === "pixel-art" &&
+                  params.isolateBackground &&
+                  params.pixelBgMode === "transparent" &&
+                  viewMode === "generated"
+                    ? {
+                        backgroundImage:
+                          "linear-gradient(45deg, #161B24 25%, transparent 25%), linear-gradient(-45deg, #161B24 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #161B24 75%), linear-gradient(-45deg, transparent 75%, #161B24 75%)",
+                        backgroundSize: "18px 18px",
+                        backgroundPosition: "0 0, 0 9px, 9px -9px, -9px 0",
+                      }
+                    : undefined
+                }
+              >
                 <img
                   src={
                     viewMode === "generated" && generatedDataUrl
@@ -907,6 +927,11 @@ export function WorkspacePage({
                   }
                   referrerPolicy="no-referrer"
                   className="max-h-full max-w-full object-contain"
+                  style={
+                    viewMode === "generated" && params.presetId === "pixel-art"
+                      ? { imageRendering: "pixelated" }
+                      : undefined
+                  }
                 />
               </div>
             )}
@@ -1095,7 +1120,7 @@ export function WorkspacePage({
                 </span>
               </label>
 
-              {params.isolateBackground && (
+              {params.isolateBackground && params.presetId !== "pixel-art" && (
                 <SliderRow
                   id="slider-bg-opacity"
                   label="Background density"
@@ -1196,6 +1221,206 @@ export function WorkspacePage({
                       placeholder={DEFAULT_ASCII_RAMP}
                       className="mt-1 w-full rounded-md border border-white/[0.12] bg-[#0C0E12] px-2.5 py-1.5 font-mono text-xs text-white"
                     />
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Dedicated Pixel Art / Retro Mosaic Controls */}
+            {params.presetId === "pixel-art" && (
+              <section className="space-y-3 border-t border-white/[0.08] pt-4">
+                <h2 className="text-xs font-semibold tracking-wide text-slate-300">
+                  Pixel Art Settings
+                </h2>
+
+                <SliderRow
+                  id="slider-pixel-size"
+                  label="Pixel size"
+                  value={params.pixelSize}
+                  min={4}
+                  max={32}
+                  step={1}
+                  display={`${params.pixelSize}px`}
+                  onChange={(v) => onParamsChange({ ...params, pixelSize: v })}
+                />
+
+                <div>
+                  <label htmlFor="pixel-palette" className="block text-[11px] text-slate-400">
+                    Color palette
+                  </label>
+                  <select
+                    id="pixel-palette"
+                    value={params.pixelPalette}
+                    onChange={(e) =>
+                      onParamsChange({
+                        ...params,
+                        pixelPalette: e.target.value as PixelPaletteId,
+                      })
+                    }
+                    className="mt-1 w-full rounded-md border border-white/[0.12] bg-[#0C0E12] px-2.5 py-1.5 text-xs text-white"
+                  >
+                    {PIXEL_PALETTES.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="mt-1.5 flex items-center gap-1" aria-hidden="true">
+                    {(PIXEL_PALETTES.find((p) => p.id === params.pixelPalette)?.swatches ?? []).map(
+                      (hex) => (
+                        <span
+                          key={hex}
+                          className="h-3 flex-1 rounded-sm border border-white/15"
+                          style={{ backgroundColor: hex }}
+                        />
+                      )
+                    )}
+                  </div>
+                </div>
+
+                {(params.pixelPalette === "custom" || params.pixelPalette === "grayscale") && (
+                  <SliderRow
+                    id="slider-pixel-colors"
+                    label={
+                      params.pixelPalette === "grayscale" ? "Grayscale shades" : "Custom color count"
+                    }
+                    value={
+                      params.pixelPalette === "grayscale"
+                        ? Math.min(16, params.pixelColorCount)
+                        : params.pixelColorCount
+                    }
+                    min={2}
+                    max={params.pixelPalette === "grayscale" ? 16 : 32}
+                    step={1}
+                    display={`${
+                      params.pixelPalette === "grayscale"
+                        ? Math.min(16, params.pixelColorCount)
+                        : params.pixelColorCount
+                    } colors`}
+                    onChange={(v) => onParamsChange({ ...params, pixelColorCount: v })}
+                  />
+                )}
+
+                <div>
+                  <label className="block text-[11px] text-slate-400">Dithering</label>
+                  <div className="mt-1 flex items-center gap-1 rounded-md bg-[#0C0E12] p-1">
+                    {(
+                      [
+                        { id: "none", label: "Off" },
+                        { id: "bayer", label: "Bayer 4×4" },
+                        { id: "floyd-steinberg", label: "Floyd" },
+                      ] as Array<{ id: PixelDitherMode; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onParamsChange({ ...params, pixelDithering: opt.id })}
+                        className={`flex-1 rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                          params.pixelDithering === opt.id
+                            ? "bg-[#2563EB] text-white"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {params.isolateBackground && (
+                  <div className="space-y-2 rounded-lg border border-white/[0.08] bg-[#0C0E12] p-2.5">
+                    <label className="block text-[11px] text-slate-400">
+                      Background fill (cutout mode)
+                    </label>
+                    <div className="flex items-center gap-1 rounded-md bg-[#141821] p-1">
+                      {(
+                        [
+                          { id: "transparent", label: "Transparent" },
+                          { id: "solid", label: "Solid Color" },
+                        ] as Array<{ id: PixelBgMode; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onParamsChange({ ...params, pixelBgMode: opt.id })}
+                          className={`flex-1 rounded px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            params.pixelBgMode === opt.id
+                              ? "bg-[#2563EB] text-white"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    {params.pixelBgMode === "solid" && (
+                      <div className="flex items-center justify-between gap-2 pt-1 text-xs text-slate-300">
+                        <label htmlFor="pixel-bg-color">Color</label>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {params.pixelBgColor}
+                          </span>
+                          <input
+                            id="pixel-bg-color"
+                            type="color"
+                            value={params.pixelBgColor}
+                            onChange={(e) =>
+                              onParamsChange({ ...params, pixelBgColor: e.target.value })
+                            }
+                            className="h-6 w-9 cursor-pointer rounded border border-white/15 bg-transparent"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-white/[0.08] bg-[#0C0E12] px-2.5 py-2 text-xs text-slate-300">
+                  <span>
+                    <strong className="font-medium text-white">Pixel grid lines</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Draw crisp border lines between blocks.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={params.pixelGridLines}
+                    onChange={(e) =>
+                      onParamsChange({ ...params, pixelGridLines: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-[#2563EB]"
+                  />
+                </label>
+
+                {params.pixelGridLines && (
+                  <div className="space-y-2.5 pl-1">
+                    <SliderRow
+                      id="slider-pixel-grid-width"
+                      label="Grid thickness"
+                      value={params.pixelGridWidth}
+                      min={0.5}
+                      max={3}
+                      step={0.5}
+                      display={`${params.pixelGridWidth.toFixed(1)}px`}
+                      onChange={(v) => onParamsChange({ ...params, pixelGridWidth: v })}
+                    />
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-300">
+                      <label htmlFor="pixel-grid-color">Grid color</label>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {params.pixelGridColor}
+                        </span>
+                        <input
+                          id="pixel-grid-color"
+                          type="color"
+                          value={params.pixelGridColor}
+                          onChange={(e) =>
+                            onParamsChange({ ...params, pixelGridColor: e.target.value })
+                          }
+                          className="h-6 w-9 cursor-pointer rounded border border-white/15 bg-transparent"
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
               </section>

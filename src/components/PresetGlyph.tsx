@@ -102,5 +102,22 @@ export function PresetGlyph({ presetId, active = false }: PresetGlyphProps) {
           </text>
         </svg>
       );
+    case "pixel-art":
+      return (
+        <svg viewBox="0 0 36 28" className="h-7 w-9 shrink-0" fill="none" aria-hidden="true">
+          <rect x="6" y="4" width="6" height="6" fill={stroke} opacity="0.45" />
+          <rect x="12" y="4" width="6" height="6" fill={stroke} opacity="0.85" />
+          <rect x="18" y="4" width="6" height="6" fill={accent} />
+          <rect x="24" y="4" width="6" height="6" fill={stroke} opacity="0.5" />
+          <rect x="6" y="10" width="6" height="6" fill={stroke} opacity="0.75" />
+          <rect x="12" y="10" width="6" height="6" fill={accent} />
+          <rect x="18" y="10" width="6" height="6" fill={accent} />
+          <rect x="24" y="10" width="6" height="6" fill={stroke} opacity="0.8" />
+          <rect x="6" y="16" width="6" height="6" fill={stroke} opacity="0.35" />
+          <rect x="12" y="16" width="6" height="6" fill={stroke} opacity="0.9" />
+          <rect x="18" y="16" width="6" height="6" fill={stroke} opacity="0.65" />
+          <rect x="24" y="16" width="6" height="6" fill={accent} opacity="0.7" />
+        </svg>
+      );
   }
 }

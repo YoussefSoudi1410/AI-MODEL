@@ -15,7 +15,7 @@
  */
 
 import type { AspectRatioOption, GenerationParams, MaskBuffer } from "../types/studio.ts";
-import { DEFAULT_ASCII_RAMP, getColorModeById, getEngineModeById } from "./presets.ts";
+import { DEFAULT_ASCII_RAMP, PIXEL_PALETTES, getColorModeById, getEngineModeById } from "./presets.ts";
 import { applyBilateralFilterGray, applyClaheGray } from "./edgeDetection.ts";
 
 export interface GenerativeProgress {
@@ -504,21 +504,31 @@ function createValueNoise(seed: number) {
  */
 class SvgCollector {
   private elements: string[] = [];
-  private readonly maxElements = 26000;
+  private readonly maxElements = 36000;
   readonly width: number;
   readonly height: number;
-  readonly bgHex: string;
+  readonly bgHex: string | null;
+  readonly crispEdges: boolean;
 
-  constructor(width: number, height: number, bgHex: string) {
+  constructor(width: number, height: number, bgHex: string | null, crispEdges = false) {
     this.width = width;
     this.height = height;
     this.bgHex = bgHex;
+    this.crispEdges = crispEdges;
   }
 
   addPath(d: string, strokeHex: string, strokeWidth: number, opacity: number) {
     if (this.elements.length >= this.maxElements || !d) return;
     this.elements.push(
       `<path d="${d}" fill="none" stroke="${strokeHex}" stroke-width="${fmt(strokeWidth)}" stroke-opacity="${opacity.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`
+    );
+  }
+
+  addRect(x: number, y: number, w: number, h: number, fillHex: string, opacity = 1) {
+    if (this.elements.length >= this.maxElements) return;
+    const opAttr = opacity < 0.999 ? ` fill-opacity="${opacity.toFixed(2)}"` : "";
+    this.elements.push(
+      `<rect x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" fill="${fillHex}"${opAttr}/>`
     );
   }
 
@@ -544,10 +554,14 @@ class SvgCollector {
   }
 
   build(): string {
+    const crispAttr = this.crispEdges ? ` shape-rendering="crispEdges"` : "";
+    const bgLine = this.bgHex
+      ? `<rect width="${this.width}" height="${this.height}" fill="${this.bgHex}"/>`
+      : null;
     return [
       `<?xml version="1.0" encoding="UTF-8"?>`,
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.width} ${this.height}" width="${this.width}" height="${this.height}">`,
-      `<rect width="${this.width}" height="${this.height}" fill="${this.bgHex}"/>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.width} ${this.height}" width="${this.width}" height="${this.height}"${crispAttr}>`,
+      ...(bgLine ? [bgLine] : []),
       ...this.elements,
       `</svg>`,
     ].join("\n");
@@ -756,6 +770,420 @@ function drawEdgeContourOverlay(
   }
 }
 
+// ---------------------------------------------------------
+// PIXEL ART / RETRO MOSAIC ENGINE (Fast 4-step CPU pipeline)
+// ---------------------------------------------------------
+const BAYER_4X4 = [
+  0, 8, 2, 10,
+  12, 4, 14, 6,
+  3, 11, 1, 9,
+  15, 7, 13, 5,
+];
+
+function findNearestPaletteColor(
+  r: number,
+  g: number,
+  b: number,
+  palette: Array<[number, number, number]>
+): [number, number, number] {
+  let best = palette[0];
+  let bestDist = Infinity;
+  for (let i = 0; i < palette.length; i++) {
+    const p = palette[i];
+    // Perceptual redmean-weighted squared distance for faithful skin & retro hues
+    const rMean = (r + p[0]) * 0.5;
+    const dr = r - p[0];
+    const dg = g - p[1];
+    const db = b - p[2];
+    const dist =
+      (2 + rMean / 256) * dr * dr +
+      4 * dg * dg +
+      (2 + (255 - rMean) / 256) * db * db;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = p;
+    }
+  }
+  return best;
+}
+
+/**
+ * Compact Median-Cut color quantizer building a faithful custom palette
+ * directly from the downscaled pixel mosaic (runs in < 2ms on CPU).
+ */
+function buildMedianCutPalette(
+  samples: Array<[number, number, number]>,
+  targetCount: number
+): Array<[number, number, number]> {
+  const k = Math.max(2, Math.min(32, Math.round(targetCount)));
+  if (samples.length === 0) return [[0, 0, 0], [255, 255, 255]];
+
+  // Cap sample set for ultra-fast worst-case runtime
+  const stride = Math.max(1, Math.floor(samples.length / 4096));
+  const initial: Array<[number, number, number]> = [];
+  for (let i = 0; i < samples.length; i += stride) initial.push(samples[i]);
+
+  let boxes: Array<Array<[number, number, number]>> = [initial];
+
+  while (boxes.length < k) {
+    let splitIdx = -1;
+    let bestRange = -1;
+    let splitChannel = 0;
+
+    for (let bi = 0; bi < boxes.length; bi++) {
+      const box = boxes[bi];
+      if (box.length < 2) continue;
+      let rMin = 255, rMax = 0, gMin = 255, gMax = 0, bMin = 255, bMax = 0;
+      for (let i = 0; i < box.length; i++) {
+        const px = box[i];
+        if (px[0] < rMin) rMin = px[0];
+        if (px[0] > rMax) rMax = px[0];
+        if (px[1] < gMin) gMin = px[1];
+        if (px[1] > gMax) gMax = px[1];
+        if (px[2] < bMin) bMin = px[2];
+        if (px[2] > bMax) bMax = px[2];
+      }
+      const rRange = rMax - rMin;
+      const gRange = gMax - gMin;
+      const bRange = bMax - bMin;
+      const maxRange = Math.max(rRange, gRange, bRange);
+      if (maxRange > bestRange) {
+        bestRange = maxRange;
+        splitIdx = bi;
+        splitChannel = rRange >= gRange && rRange >= bRange ? 0 : gRange >= bRange ? 1 : 2;
+      }
+    }
+
+    if (splitIdx === -1 || bestRange <= 1) break;
+    const chosen = boxes.splice(splitIdx, 1)[0];
+    chosen.sort((a, b) => a[splitChannel] - b[splitChannel]);
+    const mid = chosen.length >> 1;
+    boxes.push(chosen.slice(0, mid), chosen.slice(mid));
+  }
+
+  return boxes.map((box) => {
+    let sr = 0, sg = 0, sb = 0;
+    for (let i = 0; i < box.length; i++) {
+      sr += box[i][0];
+      sg += box[i][1];
+      sb += box[i][2];
+    }
+    const inv = 1 / Math.max(1, box.length);
+    return [Math.round(sr * inv), Math.round(sg * inv), Math.round(sb * inv)];
+  });
+}
+
+function buildGrayscalePalette(levels: number): Array<[number, number, number]> {
+  const n = Math.max(2, Math.min(16, Math.round(levels)));
+  const out: Array<[number, number, number]> = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1);
+    const v = Math.round(14 + t * 232);
+    out.push([v, v, v]);
+  }
+  return out;
+}
+
+async function renderPixelArt(
+  source: ImageBitmap | HTMLImageElement,
+  srcW: number,
+  srcH: number,
+  outW: number,
+  outH: number,
+  params: GenerationParams,
+  options: GenerativeRenderOptions,
+  startedAt: number,
+  onProgress?: (info: GenerativeProgress) => void
+): Promise<GenerativeOutput> {
+  const checkAbort = () => {
+    if (options.shouldAbort?.()) {
+      throw new DOMException("Generation cancelled.", "AbortError");
+    }
+  };
+
+  const pixelSize = Math.max(4, Math.min(32, Math.round(params.pixelSize || 10)));
+  // Keep physical pixel block proportions identical between preview & full-res export
+  const refScale = Math.max(1, Math.max(outW, outH) / 1024);
+  const blockPx = Math.max(4, pixelSize * (options.isPreview ? 1 : refScale));
+  const cols = Math.max(12, Math.round(outW / blockPx));
+  const rows = Math.max(12, Math.round(outH / blockPx));
+
+  // Step 1: Fast area-averaged downscaling (box average across sub-blocks)
+  onProgress?.({ stageIndex: 0, stageLabel: "Downscaling into pixel mosaic", progress: 0.18 });
+  await yieldTask();
+  checkAbort();
+
+  const sampleMult = Math.max(1, Math.min(4, Math.floor(Math.min(outW / cols, outH / rows))));
+  const sW = cols * sampleMult;
+  const sH = rows * sampleMult;
+  const { ctx: sCtx } = createCanvas(sW, sH);
+  sCtx.imageSmoothingEnabled = true;
+  const crop = computeCoverCrop(srcW, srcH, outW, outH);
+  sCtx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, sW, sH);
+  const sData = sCtx.getImageData(0, 0, sW, sH).data;
+
+  const cellCount = cols * rows;
+  const rgbBuf = new Float32Array(cellCount * 3);
+  const maskBuf = new Uint8Array(cellCount);
+  const pMask = options.personMask;
+  const isolate = Boolean(params.isolateBackground && pMask);
+  const sampleArea = sampleMult * sampleMult;
+
+  const opaqueSamples: Array<[number, number, number]> = [];
+  for (let y = 0; y < rows; y++) {
+    const ny = (y + 0.5) / rows;
+    for (let x = 0; x < cols; x++) {
+      const idx = y * cols + x;
+      const nx = (x + 0.5) / cols;
+      const isForeground = !isolate || sampleMask(pMask, nx, ny) >= 0.45;
+      maskBuf[idx] = isForeground ? 1 : 0;
+
+      let sr = 0, sg = 0, sb = 0;
+      const baseX = x * sampleMult;
+      const baseY = y * sampleMult;
+      for (let sy = 0; sy < sampleMult; sy++) {
+        const rowOff = (baseY + sy) * sW;
+        for (let sx = 0; sx < sampleMult; sx++) {
+          const o = (rowOff + baseX + sx) * 4;
+          sr += sData[o];
+          sg += sData[o + 1];
+          sb += sData[o + 2];
+        }
+      }
+      const r = sr / sampleArea;
+      const g = sg / sampleArea;
+      const b = sb / sampleArea;
+      const bo = idx * 3;
+      rgbBuf[bo] = r;
+      rgbBuf[bo + 1] = g;
+      rgbBuf[bo + 2] = b;
+
+      if (isForeground) opaqueSamples.push([r, g, b]);
+    }
+  }
+
+  // Optional mild contrast boost for GameBoy/Grayscale clarity on portraits
+  const contrastBoost = params.useClahe ? 1.08 : 1.0;
+  if (contrastBoost !== 1.0) {
+    for (let i = 0; i < rgbBuf.length; i++) {
+      rgbBuf[i] = Math.max(0, Math.min(255, (rgbBuf[i] - 128) * contrastBoost + 128));
+    }
+  }
+
+  // Step 2: Color quantization, palette mapping & optional dithering
+  onProgress?.({ stageIndex: 2, stageLabel: "Applying palette & dithering", progress: 0.48 });
+  await yieldTask();
+  checkAbort();
+
+  const paletteMeta = PIXEL_PALETTES.find((p) => p.id === params.pixelPalette);
+  let activePalette: Array<[number, number, number]> | null = null;
+
+  if (params.pixelPalette === "grayscale") {
+    activePalette = buildGrayscalePalette(Math.min(16, params.pixelColorCount || 8));
+  } else if (params.pixelPalette === "custom") {
+    activePalette = buildMedianCutPalette(opaqueSamples, params.pixelColorCount || 12);
+  } else if (paletteMeta?.colors) {
+    activePalette = paletteMeta.colors.map(hexToRgb);
+  }
+
+  // Step 3: Resolve pixel RGBA grid with Person Mask integration
+  const useTransparentBg = isolate && params.pixelBgMode === "transparent";
+  const solidBgRgb = hexToRgb(params.pixelBgColor || "#0C0E12");
+  const ditherMode = params.pixelDithering || "none";
+  const ditherStrength = activePalette
+    ? activePalette.length <= 4
+      ? 54
+      : activePalette.length <= 10
+        ? 38
+        : 28
+    : 18;
+
+  const outPixels = new Uint8ClampedArray(cellCount * 4);
+  const workRgb = new Float32Array(rgbBuf);
+
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const idx = y * cols + x;
+      const po = idx * 4;
+      const bo = idx * 3;
+
+      if (maskBuf[idx] === 0) {
+        if (useTransparentBg) {
+          outPixels[po] = 0;
+          outPixels[po + 1] = 0;
+          outPixels[po + 2] = 0;
+          outPixels[po + 3] = 0;
+        } else {
+          outPixels[po] = solidBgRgb[0];
+          outPixels[po + 1] = solidBgRgb[1];
+          outPixels[po + 2] = solidBgRgb[2];
+          outPixels[po + 3] = 255;
+        }
+        continue;
+      }
+
+      let r = workRgb[bo];
+      let g = workRgb[bo + 1];
+      let b = workRgb[bo + 2];
+
+      if (ditherMode === "bayer") {
+        const threshold = (BAYER_4X4[(y & 3) * 4 + (x & 3)] / 16 - 0.5) * ditherStrength;
+        r += threshold;
+        g += threshold;
+        b += threshold;
+      }
+
+      r = Math.max(0, Math.min(255, r));
+      g = Math.max(0, Math.min(255, g));
+      b = Math.max(0, Math.min(255, b));
+
+      let nr = Math.round(r);
+      let ng = Math.round(g);
+      let nb = Math.round(b);
+
+      if (params.pixelPalette === "grayscale") {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const matched = findNearestPaletteColor(lum, lum, lum, activePalette!);
+        nr = matched[0];
+        ng = matched[1];
+        nb = matched[2];
+      } else if (activePalette) {
+        const matched = findNearestPaletteColor(r, g, b, activePalette);
+        nr = matched[0];
+        ng = matched[1];
+        nb = matched[2];
+      } else if (ditherMode === "bayer") {
+        // Gentle 6-bit retro snap for Original Full Color + Bayer
+        nr = Math.min(255, Math.round(nr / 8) * 8);
+        ng = Math.min(255, Math.round(ng / 8) * 8);
+        nb = Math.min(255, Math.round(nb / 8) * 8);
+      }
+
+      outPixels[po] = nr;
+      outPixels[po + 1] = ng;
+      outPixels[po + 2] = nb;
+      outPixels[po + 3] = 255;
+
+      // Floyd-Steinberg error diffusion to neighboring foreground pixels
+      if (ditherMode === "floyd-steinberg" && activePalette) {
+        const errR = r - nr;
+        const errG = g - ng;
+        const errB = b - nb;
+        const spread = (nx: number, ny: number, weight: number) => {
+          if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) return;
+          const nIdx = ny * cols + nx;
+          if (maskBuf[nIdx] === 0) return;
+          const nbo = nIdx * 3;
+          workRgb[nbo] += errR * weight;
+          workRgb[nbo + 1] += errG * weight;
+          workRgb[nbo + 2] += errB * weight;
+        };
+        spread(x + 1, y, 7 / 16);
+        spread(x - 1, y + 1, 3 / 16);
+        spread(x, y + 1, 5 / 16);
+        spread(x + 1, y + 1, 1 / 16);
+      }
+    }
+  }
+
+  // Step 4: Crisp nearest-neighbor upscaling + optional grid lines & RLE SVG export
+  onProgress?.({ stageIndex: 3, stageLabel: "Upscaling crisp pixel blocks", progress: 0.82 });
+  await yieldTask();
+  checkAbort();
+
+  const { canvas: smallCanvas, ctx: smallCtx } = createCanvas(cols, rows);
+  const imgData = new ImageData(outPixels, cols, rows);
+  smallCtx.putImageData(imgData, 0, 0);
+
+  const { canvas: outCanvas, ctx: outCtx } = createCanvas(outW, outH);
+  outCtx.clearRect(0, 0, outW, outH);
+  outCtx.imageSmoothingEnabled = false;
+  outCtx.drawImage(smallCanvas, 0, 0, cols, rows, 0, 0, outW, outH);
+
+  const cellW = outW / cols;
+  const cellH = outH / rows;
+  let primitivesCount = 0;
+
+  let svg: SvgCollector | null = null;
+  if (options.requestSvg) {
+    const svgBg = useTransparentBg ? null : isolate ? params.pixelBgColor || "#0C0E12" : null;
+    svg = new SvgCollector(outW, outH, svgBg, true);
+
+    // Horizontal run-length merge dramatically shrinks SVG file size
+    for (let y = 0; y < rows; y++) {
+      let x = 0;
+      while (x < cols) {
+        const po = (y * cols + x) * 4;
+        if (outPixels[po + 3] === 0) {
+          x++;
+          continue;
+        }
+        const hex = rgbToHex(outPixels[po], outPixels[po + 1], outPixels[po + 2]);
+        let runEnd = x + 1;
+        while (runEnd < cols) {
+          const npo = (y * cols + runEnd) * 4;
+          if (
+            outPixels[npo + 3] === 0 ||
+            outPixels[npo] !== outPixels[po] ||
+            outPixels[npo + 1] !== outPixels[po + 1] ||
+            outPixels[npo + 2] !== outPixels[po + 2]
+          ) {
+            break;
+          }
+          runEnd++;
+        }
+        svg.addRect(x * cellW, y * cellH, (runEnd - x) * cellW, cellH, hex, 1);
+        primitivesCount++;
+        x = runEnd;
+      }
+    }
+  } else {
+    for (let i = 0; i < cellCount; i++) {
+      if (outPixels[i * 4 + 3] > 0) primitivesCount++;
+    }
+  }
+
+  // Optional Pixel Grid Overlay
+  if (params.pixelGridLines) {
+    const lw = Math.max(0.5, Math.min(3, params.pixelGridWidth || 1)) * (options.isPreview ? 1 : refScale * 0.75);
+    const gridHex = params.pixelGridColor || "#0C0E12";
+    const [gr, gg, gb] = hexToRgb(gridHex);
+    outCtx.strokeStyle = rgbaStr(gr, gg, gb, 0.72);
+    outCtx.lineWidth = lw;
+    outCtx.beginPath();
+    let gridD = "";
+    for (let x = 1; x < cols; x++) {
+      const gx = x * cellW;
+      outCtx.moveTo(gx, 0);
+      outCtx.lineTo(gx, outH);
+      if (svg) gridD += `M${fmt(gx)} 0V${fmt(outH)}`;
+    }
+    for (let y = 1; y < rows; y++) {
+      const gy = y * cellH;
+      outCtx.moveTo(0, gy);
+      outCtx.lineTo(outW, gy);
+      if (svg) gridD += `M0 ${fmt(gy)}H${fmt(outW)}`;
+    }
+    outCtx.stroke();
+    if (svg && gridD) {
+      svg.addPath(gridD, gridHex, lw, 0.72);
+    }
+  }
+
+  onProgress?.({ stageIndex: 4, stageLabel: "Encoding crisp pixel artwork", progress: 0.98 });
+  await yieldTask();
+
+  const blob = await canvasToBlob(outCanvas, "image/png");
+  return {
+    blob,
+    width: outW,
+    height: outH,
+    elapsedMs: Math.round(performance.now() - startedAt),
+    primitivesCount,
+    svgContent: svg ? svg.build() : undefined,
+  };
+}
+
 /**
  * Primary worker-safe rendering entry point.
  */
@@ -776,6 +1204,14 @@ export async function renderGenerativeArtwork(
 
   const isPreview = Boolean(options.isPreview);
   const requestSvg = Boolean(options.requestSvg);
+  const outDims = computeTargetDimensions(srcW, srcH, params.outputResolution, params.aspectRatio, isPreview);
+  const { width: outW, height: outH } = outDims;
+
+  // Fast-path: Pixel Art skips Sobel/Structure-Tensor analysis entirely
+  if (params.presetId === "pixel-art") {
+    return renderPixelArt(source, srcW, srcH, outW, outH, params, options, startedAt, onProgress);
+  }
+
   const engineMode = getEngineModeById(params.engineMode);
   const palette = getColorModeById(params.colorMode);
   const rng = createRng(params.seed);
@@ -785,8 +1221,6 @@ export async function renderGenerativeArtwork(
   await yieldTask();
   checkAbort();
 
-  const outDims = computeTargetDimensions(srcW, srcH, params.outputResolution, params.aspectRatio, isPreview);
-  const { width: outW, height: outH } = outDims;
   const scaleNorm = Math.min(outW, outH) / 1000;
 
   const analysisEdge = isPreview ? 380 : params.engineMode === "archival-local" ? 540 : 440;

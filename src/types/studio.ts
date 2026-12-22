@@ -10,7 +10,8 @@ export type PresetId =
   | "geometric-art"
   | "botanical-generative"
   | "abstract-procedural"
-  | "ascii-binary";
+  | "ascii-binary"
+  | "pixel-art";
 
 export type ColorModeId =
   | "monochrome-ink"
@@ -23,6 +24,18 @@ export type ColorModeId =
 export type EdgeMapMode = "edges" | "grayscale-contrast" | "inverted-depth";
 
 export type AsciiSubMode = "ascii" | "binary";
+
+export type PixelPaletteId =
+  | "original"
+  | "gameboy"
+  | "grayscale"
+  | "pico8"
+  | "cyber-neon"
+  | "custom";
+
+export type PixelDitherMode = "none" | "bayer" | "floyd-steinberg";
+
+export type PixelBgMode = "transparent" | "solid";
 
 export type OutputResolution = "1K" | "2K" | "4K";
 
@@ -53,6 +66,16 @@ export interface GenerationParams {
   asciiGridSize: number; // 6 to 24 px cell width
   asciiChars: string;
   asciiContrast: number; // 0.6 to 2.4
+  // Pixel Art / Retro Mosaic options
+  pixelSize: number; // 4 to 32
+  pixelPalette: PixelPaletteId;
+  pixelColorCount: number; // 2 to 32 (used for custom / grayscale)
+  pixelDithering: PixelDitherMode;
+  pixelGridLines: boolean;
+  pixelGridWidth: number; // 0.5 to 3 px
+  pixelGridColor: string;
+  pixelBgMode: PixelBgMode;
+  pixelBgColor: string;
   customNote: string;
 }
 
