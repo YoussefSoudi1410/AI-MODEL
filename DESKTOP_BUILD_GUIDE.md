@@ -11,14 +11,17 @@
 - `AiEngine/` — سيرفر Python FastAPI على `127.0.0.1:8765` مع Caching ذكي لنتائج الـ Mask و Depth Map و Edge Map
 
 ## 1. إعداد محرك Python (`AiEngine`)
-تأكد من تثبيت **Python 3.10+** ثم نفّذ داخل مجلد المشروع:
+تأكد من تثبيت **Python 3.13** (أو 3.11+) ثم نفّذ داخل مجلد المشروع:
 
 ```powershell
 cd AiEngine
-py -3.10 -m venv .venv
+py -3.13 -m venv .venv
 .\.venv\Scripts\activate
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
+
+> تم ضبط `requirements.txt` ليعمل مباشرة مع **Python 3.13** بدون الحاجة لـ `rembg` (الذي قد يسبب مشاكل بناء مع `numba` على 3.13)، حيث يعمل `IS-Net` و `Depth Anything V2` مباشرة عبر `onnxruntime`.
 
 ### (اختياري) تحميل موديلات ONNX للعمل 100% بدون إنترنت
 يمكنك تشغيل البرنامج مباشرة بدونه (يوجد fallback محلي بـ OpenCV/GrabCut)، أو تحميل الموديلات التالية لتحقيق أعلى جودة عزل وعمق:
