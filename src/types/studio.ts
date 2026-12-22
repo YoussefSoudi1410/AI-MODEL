@@ -9,14 +9,20 @@ export type PresetId =
   | "particle-structures"
   | "geometric-art"
   | "botanical-generative"
-  | "abstract-procedural";
+  | "abstract-procedural"
+  | "ascii-binary";
 
 export type ColorModeId =
   | "monochrome-ink"
   | "charcoal-ivory"
   | "cobalt-accent"
   | "warm-sepia"
+  | "terminal-green"
   | "full-spectral";
+
+export type EdgeMapMode = "edges" | "grayscale-contrast" | "inverted-depth";
+
+export type AsciiSubMode = "ascii" | "binary";
 
 export type OutputResolution = "1K" | "2K" | "4K";
 
@@ -34,7 +40,37 @@ export interface GenerationParams {
   aspectRatio: AspectRatioOption;
   seed: number;
   useEdgeConditioning: boolean;
+  // Preprocessing upgrades
+  edgeMapMode: EdgeMapMode;
+  useBilateralFilter: boolean;
+  useClahe: boolean;
+  // Lightweight Browser AI options
+  isolateBackground: boolean;
+  backgroundOpacity: number; // 0 to 0.6 (how much artwork remains in background)
+  boostFaceFeatures: boolean;
+  // ASCII / Binary preset options
+  asciiMode: AsciiSubMode;
+  asciiGridSize: number; // 6 to 24 px cell width
+  asciiChars: string;
+  asciiContrast: number; // 0.6 to 2.4
   customNote: string;
+}
+
+export interface MaskBuffer {
+  width: number;
+  height: number;
+  data: Uint8Array;
+}
+
+export type VisionEngineSource = "mediapipe" | "heuristic" | "idle" | "loading" | "error";
+
+export interface VisionAnalysisResult {
+  personMask?: MaskBuffer;
+  personSource?: "mediapipe" | "heuristic";
+  faceBoostMask?: MaskBuffer;
+  faceSource?: "mediapipe" | "heuristic";
+  faceLandmarksCount?: number;
+  notice?: string;
 }
 
 export interface StudioPreset {

@@ -77,5 +77,30 @@ export function PresetGlyph({ presetId, active = false }: PresetGlyphProps) {
           <path d="M3 12C9 1 15 19 21 6C26 0 30 16 34 4" stroke={stroke} strokeWidth="0.9" opacity="0.65" />
         </svg>
       );
+    case "ascii-binary":
+      return (
+        <svg viewBox="0 0 36 28" className="h-7 w-9 shrink-0" fill="none" aria-hidden="true">
+          <text
+            x="4"
+            y="11"
+            fill={accent}
+            fontSize="8.5"
+            fontFamily="JetBrains Mono, monospace"
+            fontWeight="600"
+          >
+            0101
+          </text>
+          <text
+            x="4"
+            y="21"
+            fill={stroke}
+            fontSize="8.5"
+            fontFamily="JetBrains Mono, monospace"
+            fontWeight="500"
+          >
+            @#*+
+          </text>
+        </svg>
+      );
   }
 }

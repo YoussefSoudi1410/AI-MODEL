@@ -8,16 +8,18 @@ export const SHOWCASE_IMAGES = {
   sampleFlower: "/src/assets/images/sample_source_flower_1797972780747.jpg",
 } as const;
 
+export const DEFAULT_ASCII_RAMP = "@#%*+=-:. ";
+
 export const ENGINE_MODES: EngineModeSpec[] = [
   {
     id: "standard-local",
     name: "Standard Local",
-    tierLabel: "Fast Iteration",
+    tierLabel: "Fast (i7-7500U)",
     summary:
-      "Balanced Gaussian smoothing, structure-tensor pass, and rapid curve/particle integration for tuning presets interactively.",
-    strokeMultiplier: 1.0,
+      "Balanced Bilateral/Gaussian smoothing, single structure-tensor pass, and snappy curve advection designed for dual-core laptops.",
+    strokeMultiplier: 0.95,
     tensorPasses: 1,
-    recommendedFor: "Quick visual exploration & laptops",
+    recommendedFor: "Quick slider exploration & low-RAM devices",
   },
   {
     id: "precision-local",
@@ -25,7 +27,7 @@ export const ENGINE_MODES: EngineModeSpec[] = [
     tierLabel: "Refined Contours",
     summary:
       "Multi-pass edge-tangent smoothing with higher streamline/particle sampling density and crisp sub-pixel contour ink locking.",
-    strokeMultiplier: 1.45,
+    strokeMultiplier: 1.4,
     tensorPasses: 2,
     recommendedFor: "Portraits, botanicals & detailed studies",
   },
@@ -34,10 +36,10 @@ export const ENGINE_MODES: EngineModeSpec[] = [
     name: "Archival Plotter",
     tierLabel: "Ultra Fine",
     summary:
-      "Maximum curve fidelity, refined multi-pass orientation tensors, and dense fine-line plotting built for 2K and 4K static prints.",
-    strokeMultiplier: 1.9,
+      "Maximum curve fidelity, refined multi-pass orientation tensors, and dense fine-line plotting built for 2K/4K PNG & SVG prints.",
+    strokeMultiplier: 1.85,
     tensorPasses: 3,
-    recommendedFor: "Final high-resolution gallery exports",
+    recommendedFor: "Final gallery prints & SVG exports",
   },
 ];
 
@@ -97,6 +99,17 @@ export const COLOR_MODES: Array<{
     description: "Fine iron-gall and umber inks over lightly textured rag paper.",
   },
   {
+    id: "terminal-green",
+    label: "Terminal Matrix",
+    swatches: ["#090D0B", "#10B981", "#A7F3D0"],
+    background: "#090D0B",
+    inkPrimary: "#34D399",
+    inkSecondary: "#059669",
+    inkAccent: "#A7F3D0",
+    isDarkCanvas: true,
+    description: "Classic phosphor green matrix glyphs and lines on deep obsidian ground.",
+  },
+  {
     id: "full-spectral",
     label: "Full Spectral",
     swatches: ["#141720", "#4A7298", "#C88A5A"],
@@ -119,7 +132,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       "Computes a smoothed edge-tangent vector field from the image gradient tensor and advects thousands of continuous Bézier streamlines along contours.",
     bestFor: "Portraits, petals, water, draped fabric",
     defaults: {
-      strength: 0.85,
+      strength: 0.88,
       detailLevel: 76,
       lineDensity: 72,
       structuralPreservation: 78,
@@ -153,7 +166,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       "Converts pixel tone into variable-amplitude pen-plotter scan waves paired with diagonal contour cross-hatching and crisp Canny edges.",
     bestFor: "Portraits, statues, landscapes, objects",
     defaults: {
-      strength: 0.82,
+      strength: 0.84,
       detailLevel: 78,
       lineDensity: 84,
       structuralPreservation: 86,
@@ -169,7 +182,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       "Distributes thousands of tonal micro-particles via importance sampling with local separation and delicate connecting tangent arcs.",
     bestFor: "Animals, silhouettes, faces, clouds",
     defaults: {
-      strength: 0.9,
+      strength: 0.92,
       detailLevel: 74,
       lineDensity: 78,
       structuralPreservation: 74,
@@ -186,7 +199,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       "Samples dense vertices along edges and corners, computes exact Delaunay triangles, and plots architectural wireframes with selective accent planes.",
     bestFor: "Architecture, cars, interiors, rigid forms",
     defaults: {
-      strength: 0.82,
+      strength: 0.84,
       detailLevel: 86,
       lineDensity: 66,
       structuralPreservation: 88,
@@ -203,7 +216,7 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       "Combines Fibonacci golden-angle sampling (137.5°) with branching gradient-guided vein splines and fine stippled botanical buds.",
     bestFor: "Flowers, foliage, macro organic studies",
     defaults: {
-      strength: 0.84,
+      strength: 0.86,
       detailLevel: 80,
       lineDensity: 70,
       structuralPreservation: 80,
@@ -226,6 +239,22 @@ export const STUDIO_PRESETS: StudioPreset[] = [
       colorMode: "full-spectral",
     },
   },
+  {
+    id: "ascii-binary",
+    name: "ASCII / Binary Art",
+    shortLabel: "0/1 & Glyphs",
+    algorithmName: "Adaptive Glyph Luminance Mapping (ASCII / Binary Matrix)",
+    description:
+      "Translates CLAHE-enhanced tonal density into crisp Binary (0/1) or customizable ASCII character matrices with full SVG vector text export.",
+    bestFor: "Portraits, silhouettes, editorial posters",
+    defaults: {
+      strength: 0.96,
+      detailLevel: 82,
+      lineDensity: 78,
+      structuralPreservation: 84,
+      colorMode: "terminal-green",
+    },
+  },
 ];
 
 export function getPresetById(id: StudioPreset["id"]): StudioPreset {
@@ -243,7 +272,7 @@ export function getEngineModeById(id: EngineModeSpec["id"]): EngineModeSpec {
 export function createDefaultParams(): GenerationParams {
   const initial = STUDIO_PRESETS[0];
   return {
-    engineMode: "precision-local",
+    engineMode: "standard-local",
     presetId: initial.id,
     strength: initial.defaults.strength,
     detailLevel: initial.defaults.detailLevel,
@@ -254,6 +283,16 @@ export function createDefaultParams(): GenerationParams {
     aspectRatio: "auto",
     seed: 42108,
     useEdgeConditioning: true,
+    edgeMapMode: "edges",
+    useBilateralFilter: true,
+    useClahe: true,
+    isolateBackground: false,
+    backgroundOpacity: 0.14,
+    boostFaceFeatures: false,
+    asciiMode: "binary",
+    asciiGridSize: 10,
+    asciiChars: DEFAULT_ASCII_RAMP,
+    asciiContrast: 1.25,
     customNote: "",
   };
 }

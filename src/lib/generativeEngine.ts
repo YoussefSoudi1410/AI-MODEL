@@ -1,20 +1,22 @@
 /**
- * 100% Local Image-Processing & Procedural Generative Art Engine.
- * Zero external API calls. Operates entirely on HTML5 Canvas pixel buffers using:
- *  - CIE luminance conversion + percentile contrast normalization
- *  - Separable Gaussian smoothing
- *  - Sobel gradient magnitude / orientation
- *  - Structure Tensor smoothing -> Edge Tangent Flow (ETF) vector field
- *  - Seeded Mulberry32 PRNG for deterministic reproducible seeds
- *  - Multi-octave seeded value / curl noise
- *  - 2nd-order Runge-Kutta (RK2) streamline advection
- *  - Exact Bowyer-Watson Delaunay triangulation
- *  - Importance-sampled weighted stippling & golden-angle phyllotaxis branching
+ * 100% Local Image-Processing, Lightweight-AI-Guided & Vector-SVG Generative Art Engine.
+ * Runs identically inside a Web Worker (OffscreenCanvas) OR main-thread Canvas 2D fallback.
+ *
+ * Concepts implemented:
+ *  - CIE-601 luminance + percentile contrast normalization
+ *  - Optional Bilateral Filter (skin noise suppression preserving edges)
+ *  - Optional CLAHE adaptive histogram equalization (eye/nose/mouth clarity)
+ *  - Separable Gaussian blur + Sobel gradients + Structure Tensor ETF eigenvectors
+ *  - Optional MediaPipe Person Segmentation mask & Face Landmark density boost heatmap
+ *  - Seeded Mulberry32 PRNG + multi-octave Curl Noise
+ *  - RK2 streamline advection, Bowyer-Watson Delaunay triangulation, stippling, phyllotaxis
+ *  - ASCII / Binary Matrix renderer (`0`/`1` or custom glyph ramp)
+ *  - Clean printable Illustrator-ready SVG Vector exporter
  */
 
-import type { AspectRatioOption, GenerationParams } from "../types/studio.ts";
-import { getColorModeById, getEngineModeById } from "./presets.ts";
-import { resolveClosestAspectRatio } from "./imageUtils.ts";
+import type { AspectRatioOption, GenerationParams, MaskBuffer } from "../types/studio.ts";
+import { DEFAULT_ASCII_RAMP, getColorModeById, getEngineModeById } from "./presets.ts";
+import { applyBilateralFilterGray, applyClaheGray } from "./edgeDetection.ts";
 
 export interface GenerativeProgress {
   stageIndex: number;
@@ -22,33 +24,35 @@ export interface GenerativeProgress {
   progress: number; // 0 to 1
 }
 
+export interface GenerativeRenderOptions {
+  isPreview?: boolean;
+  requestSvg?: boolean;
+  personMask?: MaskBuffer | null;
+  faceBoostMask?: MaskBuffer | null;
+  shouldAbort?: () => boolean;
+}
+
 export interface GenerativeOutput {
-  dataUrl: string;
+  blob: Blob;
   width: number;
   height: number;
   elapsedMs: number;
   primitivesCount: number;
+  svgContent?: string;
 }
 
 interface ImageField {
   width: number;
   height: number;
-  /** Original RGBA pixel array (for spectral sampling / low-strength blend) */
   rgba: Uint8ClampedArray;
-  /** Contrast-normalized luminance [0..1] (0 = black, 1 = white) */
-  luma: Float32Array;
-  /** Gaussian-smoothed luminance [0..1] */
-  smooth: Float32Array;
-  /** Sobel gradient magnitude normalized [0..1] */
-  gradMag: Float32Array;
-  /** Raw Sobel derivatives */
-  gx: Float32Array;
-  gy: Float32Array;
-  /** Smoothed Edge Tangent Flow unit vectors */
-  tx: Float32Array;
-  ty: Float32Array;
-  /** Binary-like crisp edge strength [0..1] */
-  edges: Float32Array;
+  luma: Float32Array<ArrayBufferLike>;
+  smooth: Float32Array<ArrayBufferLike>;
+  gradMag: Float32Array<ArrayBufferLike>;
+  gx: Float32Array<ArrayBufferLike>;
+  gy: Float32Array<ArrayBufferLike>;
+  tx: Float32Array<ArrayBufferLike>;
+  ty: Float32Array<ArrayBufferLike>;
+  edges: Float32Array<ArrayBufferLike>;
 }
 
 const ASPECT_RATIO_VALUES: Record<Exclude<AspectRatioOption, "auto">, number> = {
@@ -81,31 +85,98 @@ function hexToRgb(hex: string): [number, number, number] {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
+function rgbToHex(r: number, g: number, b: number): string {
+  const toH = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+  return `#${toH(r)}${toH(g)}${toH(b)}`;
+}
+
 function rgbaStr(r: number, g: number, b: number, a: number): string {
   return `rgba(${r | 0},${g | 0},${b | 0},${a.toFixed(3)})`;
 }
 
-function yieldFrame(): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, 0));
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
 }
 
-function loadHtmlImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Could not decode the source image."));
-    img.src = src;
+function fmt(n: number): string {
+  return n.toFixed(1);
+}
+
+function yieldTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function createCanvas(width: number, height: number): {
+  canvas: OffscreenCanvas | HTMLCanvasElement;
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
+} {
+  if (typeof OffscreenCanvas !== "undefined") {
+    const c = new OffscreenCanvas(width, height);
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (ctx) return { canvas: c, ctx };
+  }
+  if (typeof document !== "undefined") {
+    const c = document.createElement("canvas");
+    c.width = width;
+    c.height = height;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (ctx) return { canvas: c, ctx };
+  }
+  throw new Error("No 2D canvas context available in this environment.");
+}
+
+async function canvasToBlob(
+  canvas: OffscreenCanvas | HTMLCanvasElement,
+  mimeType = "image/png"
+): Promise<Blob> {
+  if ("convertToBlob" in canvas && typeof canvas.convertToBlob === "function") {
+    return canvas.convertToBlob({ type: mimeType });
+  }
+  return new Promise<Blob>((resolve, reject) => {
+    (canvas as HTMLCanvasElement).toBlob((b) => {
+      if (b) resolve(b);
+      else reject(new Error("Failed encoding output canvas blob."));
+    }, mimeType);
   });
+}
+
+function resolveAspectRatio(
+  srcW: number,
+  srcH: number,
+  preferred: AspectRatioOption
+): Exclude<AspectRatioOption, "auto"> {
+  if (preferred !== "auto") return preferred;
+  const ratio = srcW / Math.max(1, srcH);
+  let best: Exclude<AspectRatioOption, "auto"> = "1:1";
+  let minDiff = Infinity;
+  for (const [label, val] of Object.entries(ASPECT_RATIO_VALUES) as Array<
+    [Exclude<AspectRatioOption, "auto">, number]
+  >) {
+    const diff = Math.abs(ratio - val);
+    if (diff < minDiff) {
+      minDiff = diff;
+      best = label;
+    }
+  }
+  return best;
 }
 
 function computeTargetDimensions(
   srcW: number,
   srcH: number,
   resolution: GenerationParams["outputResolution"],
-  aspectOption: AspectRatioOption
+  aspectOption: AspectRatioOption,
+  isPreview: boolean
 ): { width: number; height: number } {
-  const maxEdge = resolution === "4K" ? 2800 : resolution === "2K" ? 1920 : 1200;
+  // Fast RAM-friendly preview ceiling (1024px) for Intel i7-7500U / 8GB RAM
+  const fullEdge = resolution === "4K" ? 2800 : resolution === "2K" ? 1920 : 1200;
+  const maxEdge = isPreview ? Math.min(1024, fullEdge) : fullEdge;
+
   if (aspectOption === "auto") {
     const scale = maxEdge / Math.max(srcW, srcH);
     return {
@@ -113,7 +184,7 @@ function computeTargetDimensions(
       height: Math.max(256, Math.round(srcH * scale)),
     };
   }
-  const chosen = resolveClosestAspectRatio(srcW, srcH, aspectOption);
+  const chosen = resolveAspectRatio(srcW, srcH, aspectOption);
   const ratio = ASPECT_RATIO_VALUES[chosen];
   if (ratio >= 1) {
     return { width: maxEdge, height: Math.max(256, Math.round(maxEdge / ratio)) };
@@ -121,15 +192,12 @@ function computeTargetDimensions(
   return { width: Math.max(256, Math.round(maxEdge * ratio)), height: maxEdge };
 }
 
-/**
- * Separable 1D Gaussian blur kernel on a Float32Array image buffer.
- */
 function gaussianBlur(
-  src: Float32Array,
+  src: Float32Array<ArrayBufferLike>,
   width: number,
   height: number,
   radius: number
-): Float32Array {
+): Float32Array<ArrayBufferLike> {
   if (radius <= 0) return src.slice();
   const sigma = Math.max(0.6, radius * 0.55);
   const kernelSize = radius * 2 + 1;
@@ -145,7 +213,6 @@ function gaussianBlur(
   const temp = new Float32Array(width * height);
   const out = new Float32Array(width * height);
 
-  // Horizontal pass
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
@@ -157,8 +224,6 @@ function gaussianBlur(
       temp[row + x] = acc;
     }
   }
-
-  // Vertical pass
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       let acc = 0;
@@ -172,15 +237,11 @@ function gaussianBlur(
   return out;
 }
 
-/**
- * Percentile contrast stretching so low-contrast photos retain full tonal dynamic range.
- */
-function normalizeContrast(luma: Float32Array): Float32Array {
+function normalizeContrast(luma: Float32Array<ArrayBufferLike>): Float32Array<ArrayBufferLike> {
   const hist = new Uint32Array(256);
   const n = luma.length;
   for (let i = 0; i < n; i++) {
-    const bin = Math.min(255, Math.max(0, Math.round(luma[i] * 255)));
-    hist[bin]++;
+    hist[Math.min(255, Math.max(0, Math.round(luma[i] * 255)))]++;
   }
   const lowCut = Math.floor(n * 0.02);
   const highCut = Math.floor(n * 0.985);
@@ -206,69 +267,68 @@ function normalizeContrast(luma: Float32Array): Float32Array {
   const hi = Math.max(lo + 0.12, maxBin / 255);
   const invSpan = 1 / (hi - lo);
   const out = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    out[i] = clamp01((luma[i] - lo) * invSpan);
-  }
+  for (let i = 0; i < n; i++) out[i] = clamp01((luma[i] - lo) * invSpan);
   return out;
 }
 
-/**
- * Builds the full Image Processing analysis field (luminance, Sobel gradients,
- * smoothed Structure Tensor Edge Tangent Flow, and adaptive Canny-like contours).
- */
-function analyzeImageField(
-  img: HTMLImageElement,
-  analysisMaxEdge: number,
-  aspectOption: AspectRatioOption,
-  detailLevel: number,
-  structuralPreservation: number,
-  tensorPasses: number
-): ImageField {
-  const dims = computeTargetDimensions(
-    img.naturalWidth,
-    img.naturalHeight,
-    analysisMaxEdge > 800 ? "2K" : "1K",
-    aspectOption
-  );
-  const scale = Math.min(1, analysisMaxEdge / Math.max(dims.width, dims.height));
-  const width = Math.max(160, Math.round(dims.width * scale));
-  const height = Math.max(160, Math.round(dims.height * scale));
-
-  const work = document.createElement("canvas");
-  work.width = width;
-  work.height = height;
-  const ctx = work.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("Canvas 2D context unavailable.");
-
-  // Center-crop cover fit matching target aspect ratio
-  const srcRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
-  const dstRatio = width / Math.max(1, height);
+function computeCoverCrop(srcW: number, srcH: number, dstW: number, dstH: number) {
+  const srcRatio = srcW / Math.max(1, srcH);
+  const dstRatio = dstW / Math.max(1, dstH);
   let sx = 0;
   let sy = 0;
-  let sw = img.naturalWidth;
-  let sh = img.naturalHeight;
+  let sw = srcW;
+  let sh = srcH;
   if (srcRatio > dstRatio) {
-    sw = img.naturalHeight * dstRatio;
-    sx = (img.naturalWidth - sw) * 0.5;
+    sw = srcH * dstRatio;
+    sx = (srcW - sw) * 0.5;
   } else {
-    sh = img.naturalWidth / dstRatio;
-    sy = (img.naturalHeight - sh) * 0.5;
+    sh = srcW / dstRatio;
+    sy = (srcH - sh) * 0.5;
   }
-  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
+  return { sx, sy, sw, sh };
+}
+
+function analyzeImageField(
+  source: ImageBitmap | HTMLImageElement,
+  srcW: number,
+  srcH: number,
+  analysisMaxEdge: number,
+  aspectOption: AspectRatioOption,
+  params: GenerationParams,
+  tensorPasses: number
+): ImageField {
+  const target = computeTargetDimensions(srcW, srcH, "1K", aspectOption, true);
+  const scale = Math.min(1, analysisMaxEdge / Math.max(target.width, target.height));
+  const width = Math.max(160, Math.round(target.width * scale));
+  const height = Math.max(160, Math.round(target.height * scale));
+
+  const { ctx } = createCanvas(width, height);
+  const crop = computeCoverCrop(srcW, srcH, width, height);
+  ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, width, height);
 
   const rgba = ctx.getImageData(0, 0, width, height).data;
   const size = width * height;
-  const rawLuma = new Float32Array(size);
+  let gray255: Float32Array<ArrayBufferLike> = new Float32Array(size);
   for (let i = 0; i < size; i++) {
     const o = i * 4;
-    rawLuma[i] = (0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]) / 255;
+    gray255[i] = 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
   }
 
+  // Optional edge-preserving Bilateral filter & CLAHE local contrast enhancement
+  if (params.useBilateralFilter) {
+    gray255 = applyBilateralFilterGray(gray255, width, height, 1.8, 22.0);
+  }
+  if (params.useClahe) {
+    gray255 = applyClaheGray(gray255, width, height, 8, 8, 2.0);
+  }
+
+  const rawLuma = new Float32Array(size);
+  for (let i = 0; i < size; i++) rawLuma[i] = clamp01(gray255[i] / 255);
+
   const luma = normalizeContrast(rawLuma);
-  const blurRadius = Math.max(1, Math.round(4 - (detailLevel / 100) * 2.6));
+  const blurRadius = Math.max(1, Math.round(3.6 - (params.detailLevel / 100) * 2.4));
   const smooth = gaussianBlur(luma, width, height, blurRadius);
 
-  // Sobel gradients
   const gx = new Float32Array(size);
   const gy = new Float32Array(size);
   const mag = new Float32Array(size);
@@ -304,8 +364,6 @@ function analyzeImageField(
   const invMax = 1 / maxMag;
   for (let i = 0; i < size; i++) gradMag[i] = Math.pow(mag[i] * invMax, 0.85);
 
-  // Structure Tensor smoothing (Jxx = gx^2, Jxy = gx*gy, Jyy = gy^2)
-  // Smooths orientation cleanly without canceling opposite gradient signs!
   let jxx: Float32Array<ArrayBufferLike> = new Float32Array(size);
   let jxy: Float32Array<ArrayBufferLike> = new Float32Array(size);
   let jyy: Float32Array<ArrayBufferLike> = new Float32Array(size);
@@ -315,14 +373,13 @@ function analyzeImageField(
     jyy[i] = gy[i] * gy[i];
   }
 
-  const tensorRadius = Math.max(2, Math.round(5 - (structuralPreservation / 100) * 2));
+  const tensorRadius = Math.max(2, Math.round(5 - (params.structuralPreservation / 100) * 2));
   for (let p = 0; p < tensorPasses; p++) {
     jxx = gaussianBlur(jxx, width, height, tensorRadius);
     jxy = gaussianBlur(jxy, width, height, tensorRadius);
     jyy = gaussianBlur(jyy, width, height, tensorRadius);
   }
 
-  // Extract dominant eigenvector (minimum eigenvalue direction = edge tangent!)
   const tx = new Float32Array(size);
   const ty = new Float32Array(size);
   for (let i = 0; i < size; i++) {
@@ -339,15 +396,13 @@ function analyzeImageField(
       vx = 1;
       vy = 0;
     }
-    // Rotate gradient eigenvector by 90 deg to obtain tangent along contour
     const len = Math.hypot(vx, vy);
     tx[i] = -vy / len;
     ty[i] = vx / len;
   }
 
-  // Adaptive non-maximum suppression edge mask for crisp structural ink passes
   const edges = new Float32Array(size);
-  const thresh = Math.max(0.06, 0.34 - (structuralPreservation / 100) * 0.24);
+  const thresh = Math.max(0.06, 0.34 - (params.structuralPreservation / 100) * 0.24);
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
     for (let x = 1; x < width - 1; x++) {
@@ -398,17 +453,17 @@ function sampleField(field: ImageField, nx: number, ny: number) {
   };
 }
 
-/**
- * Computes visual ink tone weight [0..1] adapted for dark vs light paper.
- * Dark canvas highlights bright features with bright ink; light canvas draws dark shadows with dark ink.
- */
+function sampleMask(mask: MaskBuffer | null | undefined, nx: number, ny: number): number {
+  if (!mask) return 1;
+  const x = Math.max(0, Math.min(mask.width - 1, Math.round(nx * (mask.width - 1))));
+  const y = Math.max(0, Math.min(mask.height - 1, Math.round(ny * (mask.height - 1))));
+  return mask.data[y * mask.width + x] / 255;
+}
+
 function toneWeight(luma: number, isDarkCanvas: boolean): number {
   return isDarkCanvas ? clamp01(luma) : clamp01(1 - luma);
 }
 
-/**
- * Seeded smooth 2D value noise + curl vector helper.
- */
 function createValueNoise(seed: number) {
   const hash = (ix: number, iy: number): number => {
     let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
@@ -429,7 +484,9 @@ function createValueNoise(seed: number) {
     return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
   };
   const fbm = (x: number, y: number): number =>
-    0.58 * sample(x, y) + 0.28 * sample(x * 2.03 + 11.7, y * 2.03 - 5.1) + 0.14 * sample(x * 4.11 - 3.2, y * 4.11 + 8.9);
+    0.58 * sample(x, y) +
+    0.28 * sample(x * 2.03 + 11.7, y * 2.03 - 5.1) +
+    0.14 * sample(x * 4.11 - 3.2, y * 4.11 + 8.9);
 
   const curl = (x: number, y: number): [number, number] => {
     const eps = 0.015;
@@ -443,10 +500,62 @@ function createValueNoise(seed: number) {
 }
 
 /**
- * Adds subtle archival rag/matte paper grain so generated artwork feels tactile and printed.
+ * Lightweight Vector SVG Collector for Illustrator/Inkscape export.
  */
+class SvgCollector {
+  private elements: string[] = [];
+  private readonly maxElements = 26000;
+  readonly width: number;
+  readonly height: number;
+  readonly bgHex: string;
+
+  constructor(width: number, height: number, bgHex: string) {
+    this.width = width;
+    this.height = height;
+    this.bgHex = bgHex;
+  }
+
+  addPath(d: string, strokeHex: string, strokeWidth: number, opacity: number) {
+    if (this.elements.length >= this.maxElements || !d) return;
+    this.elements.push(
+      `<path d="${d}" fill="none" stroke="${strokeHex}" stroke-width="${fmt(strokeWidth)}" stroke-opacity="${opacity.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`
+    );
+  }
+
+  addCircle(cx: number, cy: number, r: number, fillHex: string, opacity: number) {
+    if (this.elements.length >= this.maxElements) return;
+    this.elements.push(
+      `<circle cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}" fill="${fillHex}" fill-opacity="${opacity.toFixed(2)}"/>`
+    );
+  }
+
+  addPolygon(points: string, fillHex: string, fillOpacity: number, strokeHex: string, strokeWidth: number, strokeOpacity: number) {
+    if (this.elements.length >= this.maxElements) return;
+    this.elements.push(
+      `<polygon points="${points}" fill="${fillHex}" fill-opacity="${fillOpacity.toFixed(2)}" stroke="${strokeHex}" stroke-width="${fmt(strokeWidth)}" stroke-opacity="${strokeOpacity.toFixed(2)}" stroke-linejoin="round"/>`
+    );
+  }
+
+  addText(x: number, y: number, text: string, fillHex: string, fontSize: number, opacity: number) {
+    if (this.elements.length >= this.maxElements) return;
+    this.elements.push(
+      `<text x="${fmt(x)}" y="${fmt(y)}" fill="${fillHex}" fill-opacity="${opacity.toFixed(2)}" font-size="${fmt(fontSize)}" font-family="JetBrains Mono, ui-monospace, monospace" xml:space="preserve">${escapeXml(text)}</text>`
+    );
+  }
+
+  build(): string {
+    return [
+      `<?xml version="1.0" encoding="UTF-8"?>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${this.width} ${this.height}" width="${this.width}" height="${this.height}">`,
+      `<rect width="${this.width}" height="${this.height}" fill="${this.bgHex}"/>`,
+      ...this.elements,
+      `</svg>`,
+    ].join("\n");
+  }
+}
+
 function paintPaperBackground(
-  ctx: CanvasRenderingContext2D,
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
   width: number,
   height: number,
   bgHex: string,
@@ -456,7 +565,6 @@ function paintPaperBackground(
   ctx.fillStyle = bgHex;
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle vignette depth
   const grad = ctx.createRadialGradient(
     width * 0.5,
     height * 0.5,
@@ -465,63 +573,29 @@ function paintPaperBackground(
     height * 0.5,
     Math.max(width, height) * 0.72
   );
-  grad.addColorStop(0, isDark ? "rgba(255,255,255,0.025)" : "rgba(255,255,255,0.18)");
-  grad.addColorStop(1, isDark ? "rgba(0,0,0,0.22)" : "rgba(20,18,14,0.06)");
+  grad.addColorStop(0, isDark ? "rgba(255,255,255,0.024)" : "rgba(255,255,255,0.16)");
+  grad.addColorStop(1, isDark ? "rgba(0,0,0,0.2)" : "rgba(20,18,14,0.05)");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  // Sparse archival fiber speckles
-  const speckCount = Math.min(2800, Math.round((width * height) / 700));
-  ctx.fillStyle = isDark ? "rgba(255,255,255,0.028)" : "rgba(30,25,20,0.032)";
+  const speckCount = Math.min(2000, Math.round((width * height) / 900));
+  ctx.fillStyle = isDark ? "rgba(255,255,255,0.025)" : "rgba(30,25,20,0.028)";
   for (let i = 0; i < speckCount; i++) {
-    const x = rng() * width;
-    const y = rng() * height;
-    const s = 0.8 + rng() * 1.4;
-    ctx.fillRect(x, y, s, s);
+    ctx.fillRect(rng() * width, rng() * height, 0.9 + rng() * 1.1, 0.9 + rng() * 1.1);
   }
 }
 
-/**
- * Crisp Canny-like edge contour ink overlay controlled by structuralPreservation.
- */
-function drawEdgeContourOverlay(
-  ctx: CanvasRenderingContext2D,
-  field: ImageField,
-  outW: number,
-  outH: number,
+function resolveColorHex(
   palette: ReturnType<typeof getColorModeById>,
   colorMode: GenerationParams["colorMode"],
-  strengthFactor: number
-) {
-  if (strengthFactor <= 0.05) return;
-  const accentRgb = hexToRgb(colorMode === "cobalt-accent" ? palette.inkAccent : palette.inkPrimary);
-  const stepX = outW / field.width;
-  const stepY = outH / field.height;
-  const strokeSize = Math.max(1, Math.min(outW, outH) / 680);
-
-  ctx.lineCap = "round";
-  ctx.lineWidth = strokeSize;
-
-  for (let y = 1; y < field.height - 1; y += 1) {
-    const row = y * field.width;
-    for (let x = 1; x < field.width - 1; x += 1) {
-      const e = field.edges[row + x];
-      if (e < 0.14) continue;
-      const alpha = clamp01(e * 0.55 * strengthFactor);
-      if (colorMode === "full-spectral") {
-        const o = (row + x) * 4;
-        ctx.fillStyle = rgbaStr(
-          Math.min(255, field.rgba[o] + 35),
-          Math.min(255, field.rgba[o + 1] + 35),
-          Math.min(255, field.rgba[o + 2] + 35),
-          alpha
-        );
-      } else {
-        ctx.fillStyle = rgbaStr(accentRgb[0], accentRgb[1], accentRgb[2], alpha);
-      }
-      ctx.fillRect(x * stepX, y * stepY, strokeSize * 1.15, strokeSize * 1.15);
-    }
+  sampled: { r: number; g: number; b: number },
+  useAccent: boolean
+): string {
+  if (colorMode === "full-spectral") {
+    const lift = palette.isDarkCanvas ? 28 : -16;
+    return rgbToHex(sampled.r + lift, sampled.g + lift, sampled.b + lift);
   }
+  return useAccent ? palette.inkAccent : palette.inkPrimary;
 }
 
 function resolveStrokeColor(
@@ -530,21 +604,38 @@ function resolveStrokeColor(
   sampled: { r: number; g: number; b: number; grad: number },
   useAccent: boolean,
   alpha: number
-): string {
-  if (colorMode === "full-spectral") {
-    const lift = palette.isDarkCanvas ? 28 : -18;
-    const r = Math.max(0, Math.min(255, sampled.r + lift));
-    const g = Math.max(0, Math.min(255, sampled.g + lift));
-    const b = Math.max(0, Math.min(255, sampled.b + lift));
-    return rgbaStr(r, g, b, alpha);
-  }
-  const rgb = hexToRgb(useAccent ? palette.inkAccent : palette.inkPrimary);
-  return rgbaStr(rgb[0], rgb[1], rgb[2], alpha);
+): { rgba: string; hex: string } {
+  const hex = resolveColorHex(palette, colorMode, sampled, useAccent);
+  const [r, g, b] = hexToRgb(hex);
+  return { rgba: rgbaStr(r, g, b, alpha), hex };
 }
 
 /**
- * Exact Bowyer-Watson Delaunay triangulation for Geometric Art preset.
+ * Evaluates combined person mask visibility and facial landmark density boost at (nx, ny).
  */
+function evaluateSpatialWeights(
+  nx: number,
+  ny: number,
+  params: GenerationParams,
+  personMask: MaskBuffer | null | undefined,
+  faceBoostMask: MaskBuffer | null | undefined
+): { visibility: number; boost: number } {
+  let visibility = 1;
+  if (params.isolateBackground && personMask) {
+    const m = sampleMask(personMask, nx, ny);
+    const bgFloor = Math.max(0, Math.min(0.6, params.backgroundOpacity));
+    visibility = bgFloor + (1 - bgFloor) * m;
+  }
+
+  let boost = 1;
+  if (params.boostFaceFeatures && faceBoostMask) {
+    const f = sampleMask(faceBoostMask, nx, ny);
+    boost = 1 + f * 1.15; // up to 2.15x emphasis on eyes/brows/nose/lips
+  }
+  return { visibility, boost };
+}
+
+// Bowyer-Watson Delaunay Triangulation
 interface Point2D {
   x: number;
   y: number;
@@ -595,13 +686,9 @@ function delaunayTriangulate(inputPts: Point2D[], width: number, height: number)
     const p = pts[pi];
     const bad: Triangle[] = [];
     const good: Triangle[] = [];
-
     for (let t = 0; t < triangles.length; t++) {
-      if (circumcircleContains(pts, triangles[t], p.x, p.y)) {
-        bad.push(triangles[t]);
-      } else {
-        good.push(triangles[t]);
-      }
+      if (circumcircleContains(pts, triangles[t], p.x, p.y)) bad.push(triangles[t]);
+      else good.push(triangles[t]);
     }
 
     const edgeCount = new Map<string, [number, number, number]>();
@@ -617,11 +704,8 @@ function delaunayTriangulate(inputPts: Point2D[], width: number, height: number)
       addEdge(tri.b, tri.c);
       addEdge(tri.c, tri.a);
     }
-
     for (const [, [u, v, count]] of edgeCount) {
-      if (count === 1) {
-        good.push({ a: u, b: v, c: pi });
-      }
+      if (count === 1) good.push({ a: u, b: v, c: pi });
     }
     triangles = good;
   }
@@ -629,139 +713,160 @@ function delaunayTriangulate(inputPts: Point2D[], width: number, height: number)
   return triangles.filter((t) => t.a < s0 && t.b < s0 && t.c < s0);
 }
 
-/**
- * Main asynchronous generative pipeline entry point.
- */
-export async function runGenerativePipeline(
-  sourceDataUrl: string,
+function drawEdgeContourOverlay(
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+  field: ImageField,
+  outW: number,
+  outH: number,
+  palette: ReturnType<typeof getColorModeById>,
   params: GenerationParams,
-  onProgress?: (info: GenerativeProgress) => void,
-  signal?: AbortSignal
+  personMask: MaskBuffer | null | undefined,
+  faceBoostMask: MaskBuffer | null | undefined
+) {
+  const strengthFactor = params.structuralPreservation / 100;
+  if (strengthFactor <= 0.05) return;
+  const accentRgb = hexToRgb(params.colorMode === "cobalt-accent" ? palette.inkAccent : palette.inkPrimary);
+  const stepX = outW / field.width;
+  const stepY = outH / field.height;
+  const strokeSize = Math.max(1, Math.min(outW, outH) / 680);
+
+  for (let y = 1; y < field.height - 1; y++) {
+    const ny = y / field.height;
+    const row = y * field.width;
+    for (let x = 1; x < field.width - 1; x++) {
+      const e = field.edges[row + x];
+      if (e < 0.14) continue;
+      const nx = x / field.width;
+      const { visibility, boost } = evaluateSpatialWeights(nx, ny, params, personMask, faceBoostMask);
+      if (visibility < 0.06) continue;
+      const alpha = clamp01(e * 0.48 * strengthFactor * visibility * Math.min(1.4, boost));
+      if (params.colorMode === "full-spectral") {
+        const o = (row + x) * 4;
+        ctx.fillStyle = rgbaStr(
+          Math.min(255, field.rgba[o] + 30),
+          Math.min(255, field.rgba[o + 1] + 30),
+          Math.min(255, field.rgba[o + 2] + 30),
+          alpha
+        );
+      } else {
+        ctx.fillStyle = rgbaStr(accentRgb[0], accentRgb[1], accentRgb[2], alpha);
+      }
+      ctx.fillRect(x * stepX, y * stepY, strokeSize * 1.12, strokeSize * 1.12);
+    }
+  }
+}
+
+/**
+ * Primary worker-safe rendering entry point.
+ */
+export async function renderGenerativeArtwork(
+  source: ImageBitmap | HTMLImageElement,
+  srcW: number,
+  srcH: number,
+  params: GenerationParams,
+  options: GenerativeRenderOptions = {},
+  onProgress?: (info: GenerativeProgress) => void
 ): Promise<GenerativeOutput> {
   const startedAt = performance.now();
   const checkAbort = () => {
-    if (signal?.aborted) {
-      throw new DOMException("Generation cancelled by user.", "AbortError");
+    if (options.shouldAbort?.()) {
+      throw new DOMException("Generation cancelled.", "AbortError");
     }
   };
 
-  onProgress?.({ stageIndex: 0, stageLabel: "Decoding & normalizing luminance", progress: 0.08 });
-  const img = await loadHtmlImage(sourceDataUrl);
-  checkAbort();
-
+  const isPreview = Boolean(options.isPreview);
+  const requestSvg = Boolean(options.requestSvg);
   const engineMode = getEngineModeById(params.engineMode);
   const palette = getColorModeById(params.colorMode);
   const rng = createRng(params.seed);
   const noise = createValueNoise(params.seed);
 
-  const outDims = computeTargetDimensions(
-    img.naturalWidth,
-    img.naturalHeight,
-    params.outputResolution,
-    params.aspectRatio
-  );
+  onProgress?.({ stageIndex: 0, stageLabel: "Analyzing luminance & CLAHE", progress: 0.1 });
+  await yieldTask();
+  checkAbort();
+
+  const outDims = computeTargetDimensions(srcW, srcH, params.outputResolution, params.aspectRatio, isPreview);
   const { width: outW, height: outH } = outDims;
   const scaleNorm = Math.min(outW, outH) / 1000;
 
-  onProgress?.({ stageIndex: 1, stageLabel: "Computing Sobel & Structure Tensor field", progress: 0.22 });
-  await yieldFrame();
-  checkAbort();
-
-  const analysisEdge = params.engineMode === "archival-local" ? 560 : 440;
+  const analysisEdge = isPreview ? 380 : params.engineMode === "archival-local" ? 540 : 440;
   const field = analyzeImageField(
-    img,
+    source,
+    srcW,
+    srcH,
     analysisEdge,
     params.aspectRatio,
-    params.detailLevel,
-    params.structuralPreservation,
+    params,
     engineMode.tensorPasses
   );
   checkAbort();
 
-  const canvas = document.createElement("canvas");
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas 2D context unavailable.");
+  onProgress?.({ stageIndex: 1, stageLabel: "Preparing canvas & orientation field", progress: 0.25 });
+  const { canvas, ctx } = createCanvas(outW, outH);
+  const svg = requestSvg ? new SvgCollector(outW, outH, palette.background) : null;
 
-  // Paint tactile archival background
   paintPaperBackground(ctx, outW, outH, palette.background, palette.isDarkCanvas, rng);
 
-  // If Generation Strength < 0.96, gently blend preserved tonal underpainting
-  const underpaintAlpha = Math.max(0, (1 - params.strength) * 0.62);
-  if (underpaintAlpha > 0.02) {
+  // Subtle photographic underpainting when Generation Strength < 96%
+  const underpaintAlpha = Math.max(0, (1 - params.strength) * 0.58);
+  if (underpaintAlpha > 0.02 && params.presetId !== "ascii-binary") {
     ctx.save();
     ctx.globalAlpha = underpaintAlpha;
-    if (!palette.isDarkCanvas) ctx.filter = "grayscale(65%) contrast(1.08)";
-    else ctx.filter = "brightness(0.85) contrast(1.12)";
-    const srcRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
-    const dstRatio = outW / Math.max(1, outH);
-    let sx = 0, sy = 0, sw = img.naturalWidth, sh = img.naturalHeight;
-    if (srcRatio > dstRatio) {
-      sw = img.naturalHeight * dstRatio;
-      sx = (img.naturalWidth - sw) * 0.5;
-    } else {
-      sh = img.naturalWidth / dstRatio;
-      sy = (img.naturalHeight - sh) * 0.5;
-    }
-    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+    const crop = computeCoverCrop(srcW, srcH, outW, outH);
+    ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, outW, outH);
     ctx.restore();
   }
 
   const densityNorm = params.lineDensity / 100;
   const detailNorm = params.detailLevel / 100;
   const structNorm = params.structuralPreservation / 100;
-  const mult = engineMode.strokeMultiplier;
+  const mult = engineMode.strokeMultiplier * (isPreview ? 0.78 : 1.0);
+  const pMask = options.personMask;
+  const fMask = options.faceBoostMask;
 
   let primitivesCount = 0;
-
-  onProgress?.({ stageIndex: 2, stageLabel: "Synthesizing procedural linework", progress: 0.42 });
-  await yieldFrame();
-  checkAbort();
-
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
+
+  onProgress?.({ stageIndex: 2, stageLabel: "Rendering procedural geometry", progress: 0.35 });
+  await yieldTask();
+  checkAbort();
 
   // ---------------------------------------------------------
   // 1. ORGANIC FLOW: Structure-Tensor ETF + RK2 Streamlines
   // ---------------------------------------------------------
   if (params.presetId === "organic-flow") {
-    const totalLines = Math.round((1100 + densityNorm * 2800) * mult);
-    const maxSteps = Math.round(22 + detailNorm * 42);
+    const totalLines = Math.round((1050 + densityNorm * 2400) * mult);
+    const maxSteps = Math.round(20 + detailNorm * 38);
     const stepLen = Math.max(2.2, (5.2 - detailNorm * 2.2) * scaleNorm);
-    const chunkSize = 260;
 
     for (let i = 0; i < totalLines; i++) {
-      if (i > 0 && i % chunkSize === 0) {
+      if (i > 0 && i % 260 === 0) {
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Advecting flow-field streamlines",
-          progress: 0.42 + (i / totalLines) * 0.45,
+          progress: 0.35 + (i / totalLines) * 0.54,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
 
-      // Importance sampling biased toward expressive tone and edges
-      let nx = rng();
-      let ny = rng();
-      let sample = sampleField(field, nx, ny);
-      let weight = toneWeight(sample.smooth, palette.isDarkCanvas) * 0.72 + sample.grad * 0.55;
-      if (rng() > weight + 0.14) {
-        nx = rng();
-        ny = rng();
-        sample = sampleField(field, nx, ny);
-        weight = toneWeight(sample.smooth, palette.isDarkCanvas) * 0.72 + sample.grad * 0.55;
-      }
-      if (weight < 0.08 && rng() > 0.25) continue;
+      const nx = rng();
+      const ny = rng();
+      const { visibility, boost } = evaluateSpatialWeights(nx, ny, params, pMask, fMask);
+      if (rng() > visibility) continue;
+
+      const sample = sampleField(field, nx, ny);
+      const weight =
+        (toneWeight(sample.smooth, palette.isDarkCanvas) * 0.7 + sample.grad * 0.55) * boost;
+      if (weight < 0.1 && rng() > 0.22) continue;
 
       const pts: Array<[number, number]> = [];
-      let cx = nx * outW;
-      let cy = ny * outH;
-      let prevDx = sample.tx;
-      let prevDy = sample.ty;
+      const cx = nx * outW;
+      const cy = ny * outH;
+      const prevDx = sample.tx;
+      const prevDy = sample.ty;
 
-      // Forward + backward trace along Edge Tangent Flow using RK2
       for (const dir of [-1, 1]) {
         let px = cx;
         let py = cy;
@@ -782,7 +887,6 @@ export async function runGenerativePipeline(
           vx /= vlen;
           vy /= vlen;
 
-          // RK2 midpoint
           const mx = px + vx * stepLen * 0.5;
           const my = py + vy * stepLen * 0.5;
           const s2 = sampleField(field, mx / outW, my / outH);
@@ -809,20 +913,27 @@ export async function runGenerativePipeline(
       if (pts.length < 4) continue;
       const isAccent =
         params.colorMode === "cobalt-accent"
-          ? sample.grad > 0.46 && rng() < 0.34
-          : sample.grad > 0.55;
-      const alpha = clamp01(0.16 + weight * 0.62);
-      ctx.strokeStyle = resolveStrokeColor(palette, params.colorMode, sample, isAccent, alpha);
-      ctx.lineWidth = Math.max(0.55, (0.55 + weight * 1.45) * scaleNorm);
+          ? sample.grad > 0.45 && rng() < 0.35
+          : sample.grad > 0.54;
+      const alpha = clamp01((0.14 + weight * 0.58) * visibility);
+      const col = resolveStrokeColor(palette, params.colorMode, sample, isAccent, alpha);
+      const lw = Math.max(0.55, (0.55 + Math.min(1.4, weight) * 1.35) * scaleNorm);
 
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.beginPath();
       ctx.moveTo(pts[0][0], pts[0][1]);
+      let dStr = svg ? `M${fmt(pts[0][0])} ${fmt(pts[0][1])}` : "";
       for (let k = 1; k < pts.length - 1; k++) {
         const mx = (pts[k][0] + pts[k + 1][0]) * 0.5;
         const my = (pts[k][1] + pts[k + 1][1]) * 0.5;
         ctx.quadraticCurveTo(pts[k][0], pts[k][1], mx, my);
+        if (svg && k % 2 === 1) {
+          dStr += ` Q${fmt(pts[k][0])} ${fmt(pts[k][1])} ${fmt(mx)} ${fmt(my)}`;
+        }
       }
       ctx.stroke();
+      svg?.addPath(dStr, col.hex, lw, alpha);
       primitivesCount++;
     }
   }
@@ -831,30 +942,29 @@ export async function runGenerativePipeline(
   // 2. MATHEMATICAL CURVES: Harmonic Contours + Ruled Bézier
   // ---------------------------------------------------------
   else if (params.presetId === "mathematical-curves") {
-    const numCurves = Math.round((95 + densityNorm * 165) * mult * 0.85);
+    const numCurves = Math.round((85 + densityNorm * 145) * mult * 0.85);
     const freq = 2.4 + detailNorm * 5.2;
     const phaseBase = rng() * Math.PI * 2;
     const maxOffset = (18 + (1 - structNorm) * 28 + detailNorm * 16) * scaleNorm;
-
-    // Layer A: Concentric subject-guided harmonic ellipses
     const cx = outW * (0.48 + (rng() - 0.5) * 0.06);
     const cy = outH * (0.48 + (rng() - 0.5) * 0.06);
     const maxRad = Math.hypot(outW, outH) * 0.58;
-    const ringCount = Math.round(numCurves * 0.62);
+    const ringCount = Math.round(numCurves * 0.58);
 
     for (let r = 0; r < ringCount; r++) {
-      if (r % 25 === 0) {
+      if (r % 24 === 0) {
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Plotting harmonic Bézier envelopes",
-          progress: 0.42 + (r / ringCount) * 0.28,
+          progress: 0.35 + (r / ringCount) * 0.28,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       const radius = (r / ringCount) * maxRad + 8 * scaleNorm;
-      const segments = Math.round(140 + detailNorm * 120);
+      const segments = Math.round(110 + detailNorm * 110);
       ctx.beginPath();
+      let dStr = "";
       let prevX = 0;
       let prevY = 0;
 
@@ -863,15 +973,21 @@ export async function runGenerativePipeline(
         const bx = cx + Math.cos(ang) * radius;
         const by = cy + Math.sin(ang) * radius;
         const sp = sampleField(field, bx / outW, by / outH);
-        const tw = toneWeight(sp.smooth, palette.isDarkCanvas);
+        const { visibility, boost } = evaluateSpatialWeights(bx / outW, by / outH, params, pMask, fMask);
+        const tw = toneWeight(sp.smooth, palette.isDarkCanvas) * boost * visibility;
         const harmonic =
-          Math.sin(ang * freq + phaseBase + r * 0.08) * (tw * maxOffset * 0.55) +
-          sp.grad * maxOffset * 0.48;
+          Math.sin(ang * freq + phaseBase + r * 0.08) * (tw * maxOffset * 0.52) +
+          sp.grad * maxOffset * 0.45 * visibility;
         const px = bx + Math.cos(ang) * harmonic;
         const py = by + Math.sin(ang) * harmonic;
-        if (s === 0) ctx.moveTo(px, py);
-        else {
-          ctx.quadraticCurveTo(prevX, prevY, (prevX + px) * 0.5, (prevY + py) * 0.5);
+        if (s === 0) {
+          ctx.moveTo(px, py);
+          if (svg) dStr += `M${fmt(px)} ${fmt(py)}`;
+        } else {
+          const mx = (prevX + px) * 0.5;
+          const my = (prevY + py) * 0.5;
+          ctx.quadraticCurveTo(prevX, prevY, mx, my);
+          if (svg && s % 2 === 0) dStr += ` Q${fmt(prevX)} ${fmt(prevY)} ${fmt(mx)} ${fmt(my)}`;
         }
         prevX = px;
         prevY = py;
@@ -879,34 +995,40 @@ export async function runGenerativePipeline(
 
       const midSample = sampleField(field, 0.5, 0.5);
       const isAccent = r % 9 === 0 && params.colorMode === "cobalt-accent";
-      ctx.strokeStyle = resolveStrokeColor(palette, params.colorMode, midSample, isAccent, isAccent ? 0.55 : 0.24);
-      ctx.lineWidth = Math.max(0.55, (isAccent ? 1.15 : 0.72) * scaleNorm);
+      const alpha = isAccent ? 0.52 : 0.22;
+      const lw = Math.max(0.55, (isAccent ? 1.15 : 0.72) * scaleNorm);
+      const col = resolveStrokeColor(palette, params.colorMode, midSample, isAccent, alpha);
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.stroke();
+      svg?.addPath(dStr, col.hex, lw, alpha);
       primitivesCount++;
     }
 
-    // Layer B: Sweeping tangent Bézier ribbons locking tightly onto image contours
-    const ribbonCount = Math.round((850 + densityNorm * 1700) * mult * 0.8);
+    const ribbonCount = Math.round((800 + densityNorm * 1500) * mult * 0.8);
     for (let i = 0; i < ribbonCount; i++) {
       if (i % 250 === 0) {
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Refining ruled spline curves",
-          progress: 0.7 + (i / ribbonCount) * 0.2,
+          progress: 0.63 + (i / ribbonCount) * 0.26,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       const nx = rng();
       const ny = rng();
+      const { visibility, boost } = evaluateSpatialWeights(nx, ny, params, pMask, fMask);
+      if (rng() > visibility) continue;
+
       const sp = sampleField(field, nx, ny);
-      const tw = toneWeight(sp.smooth, palette.isDarkCanvas);
-      if (tw + sp.grad * 0.65 < 0.2 && rng() > 0.15) continue;
+      const tw = toneWeight(sp.smooth, palette.isDarkCanvas) * boost;
+      if (tw + sp.grad * 0.65 < 0.2 && rng() > 0.14) continue;
 
       const x0 = nx * outW;
       const y0 = ny * outH;
-      const span = (26 + tw * 58 + detailNorm * 24) * scaleNorm;
-      const bend = (sp.grad * 22 + 8) * scaleNorm * (rng() < 0.5 ? 1 : -1);
+      const span = (24 + Math.min(1.5, tw) * 54 + detailNorm * 22) * scaleNorm;
+      const bend = (sp.grad * 20 + 8) * scaleNorm * (rng() < 0.5 ? 1 : -1);
       const x1 = x0 + sp.tx * span * 0.5 - sp.ty * bend;
       const y1 = y0 + sp.ty * span * 0.5 + sp.tx * bend;
       const x2 = x0 + sp.tx * span;
@@ -914,18 +1036,16 @@ export async function runGenerativePipeline(
 
       const isAccent =
         params.colorMode === "cobalt-accent" ? sp.grad > 0.45 && rng() < 0.4 : sp.grad > 0.52;
-      ctx.strokeStyle = resolveStrokeColor(
-        palette,
-        params.colorMode,
-        sp,
-        isAccent,
-        clamp01(0.2 + tw * 0.68)
-      );
-      ctx.lineWidth = Math.max(0.5, (0.45 + tw * 1.35) * scaleNorm);
+      const alpha = clamp01((0.18 + tw * 0.62) * visibility);
+      const lw = Math.max(0.5, (0.45 + Math.min(1.3, tw) * 1.3) * scaleNorm);
+      const col = resolveStrokeColor(palette, params.colorMode, sp, isAccent, alpha);
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       ctx.quadraticCurveTo(x1, y1, x2, y2);
       ctx.stroke();
+      svg?.addPath(`M${fmt(x0)} ${fmt(y0)} Q${fmt(x1)} ${fmt(y1)} ${fmt(x2)} ${fmt(y2)}`, col.hex, lw, alpha);
       primitivesCount++;
     }
   }
@@ -934,8 +1054,8 @@ export async function runGenerativePipeline(
   // 3. GENERATIVE LINE ART: Plotter Wave Engraving + Hatch
   // ---------------------------------------------------------
   else if (params.presetId === "generative-line-art") {
-    const rows = Math.round((64 + densityNorm * 140) * Math.min(1.5, mult));
-    const cols = Math.round(130 + detailNorm * 190);
+    const rows = Math.round((62 + densityNorm * 130) * Math.min(1.45, mult));
+    const cols = Math.round(120 + detailNorm * 170);
     const waveAmp = (outH / rows) * (0.72 + (1 - structNorm) * 0.55);
     const marginX = outW * 0.03;
     const marginY = outH * 0.03;
@@ -947,71 +1067,81 @@ export async function runGenerativePipeline(
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Plotting elevation scan ribbons",
-          progress: 0.42 + (r / rows) * 0.36,
+          progress: 0.35 + (r / rows) * 0.42,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       const baseY = marginY + (r / Math.max(1, rows - 1)) * drawH;
       let phase = r * 0.42;
+      let dStr = "";
 
       ctx.beginPath();
       for (let c = 0; c <= cols; c++) {
-        const u = c / cols;
-        const x = marginX + u * drawW;
+        const x = marginX + (c / cols) * drawW;
         const sp = sampleField(field, x / outW, baseY / outH);
-        const tw = toneWeight(sp.smooth, palette.isDarkCanvas);
-        phase += 0.22 + tw * (0.7 + detailNorm * 0.85);
-        const dy = Math.sin(phase) * (tw * waveAmp * 0.62) - tw * waveAmp * 0.45;
-        const y = baseY + dy;
-        if (c === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        const { visibility, boost } = evaluateSpatialWeights(x / outW, baseY / outH, params, pMask, fMask);
+        const tw = toneWeight(sp.smooth, palette.isDarkCanvas) * visibility * Math.min(1.45, boost);
+        phase += 0.22 + tw * (0.68 + detailNorm * 0.85);
+        const y = baseY + Math.sin(phase) * (tw * waveAmp * 0.58) - tw * waveAmp * 0.42;
+        if (c === 0) {
+          ctx.moveTo(x, y);
+          if (svg) dStr += `M${fmt(x)} ${fmt(y)}`;
+        } else {
+          ctx.lineTo(x, y);
+          if (svg && c % 2 === 0) dStr += ` L${fmt(x)} ${fmt(y)}`;
+        }
       }
 
       const rowSample = sampleField(field, 0.5, baseY / outH);
       const isAccent = params.colorMode === "cobalt-accent" && r % 11 === 0;
-      ctx.strokeStyle = resolveStrokeColor(
-        palette,
-        params.colorMode,
-        rowSample,
-        isAccent,
-        isAccent ? 0.65 : 0.72
-      );
-      ctx.lineWidth = Math.max(0.65, (0.62 + (1 - densityNorm) * 0.55) * scaleNorm);
+      const alpha = isAccent ? 0.65 : 0.72;
+      const lw = Math.max(0.62, (0.6 + (1 - densityNorm) * 0.5) * scaleNorm);
+      const col = resolveStrokeColor(palette, params.colorMode, rowSample, isAccent, alpha);
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.stroke();
+      svg?.addPath(dStr, col.hex, lw, alpha);
       primitivesCount++;
     }
 
-    // Secondary crisp diagonal contour cross-hatching in deep shadow/bright zones
-    const hatchSpacing = Math.max(6, Math.round((19 - densityNorm * 11) * scaleNorm));
+    // Secondary diagonal contour hatching
+    const hatchSpacing = Math.max(7, Math.round((20 - densityNorm * 11) * scaleNorm));
     const maxSpan = outW + outH;
-    ctx.lineWidth = Math.max(0.45, 0.62 * scaleNorm);
+    const spMid = sampleField(field, 0.5, 0.5);
+    const colHatch = resolveStrokeColor(palette, params.colorMode, spMid, false, 0.3);
+    ctx.strokeStyle = colHatch.rgba;
+    ctx.lineWidth = Math.max(0.45, 0.58 * scaleNorm);
+
     for (let d = -outH; d < maxSpan; d += hatchSpacing) {
       let drawing = false;
+      let dStr = "";
       ctx.beginPath();
-      for (let y = 0; y < outH; y += Math.max(4, Math.round(7 * scaleNorm))) {
+      for (let y = 0; y < outH; y += Math.max(4, Math.round(8 * scaleNorm))) {
         const x = d + y * 0.65;
         if (x < 0 || x >= outW) {
           drawing = false;
           continue;
         }
+        const { visibility, boost } = evaluateSpatialWeights(x / outW, y / outH, params, pMask, fMask);
         const sp = sampleField(field, x / outW, y / outH);
-        const tw = toneWeight(sp.smooth, palette.isDarkCanvas);
+        const tw = toneWeight(sp.smooth, palette.isDarkCanvas) * visibility * boost;
         if (tw > 0.56) {
           if (!drawing) {
             ctx.moveTo(x, y);
+            if (svg) dStr += `M${fmt(x)} ${fmt(y)}`;
             drawing = true;
           } else {
             ctx.lineTo(x, y);
+            if (svg) dStr += ` L${fmt(x)} ${fmt(y)}`;
           }
           primitivesCount++;
         } else {
           drawing = false;
         }
       }
-      const spMid = sampleField(field, 0.5, 0.5);
-      ctx.strokeStyle = resolveStrokeColor(palette, params.colorMode, spMid, false, 0.34);
       ctx.stroke();
+      if (dStr) svg?.addPath(dStr, colHatch.hex, Math.max(0.45, 0.58 * scaleNorm), 0.3);
     }
   }
 
@@ -1019,71 +1149,77 @@ export async function runGenerativePipeline(
   // 4. PARTICLE STRUCTURES: Weighted Stippling + Field Arcs
   // ---------------------------------------------------------
   else if (params.presetId === "particle-structures") {
-    const targetDots = Math.round((4500 + densityNorm * 11500) * mult);
+    const targetDots = Math.round((4200 + densityNorm * 10500) * mult);
     const maxAttempts = targetDots * 4;
-    const minRadius = Math.max(0.65, (0.65 + (1 - detailNorm) * 0.7) * scaleNorm);
-    const maxRadius = Math.max(2.0, (2.2 + (1 - densityNorm) * 2.2) * scaleNorm);
+    const minRadius = Math.max(0.65, (0.65 + (1 - detailNorm) * 0.65) * scaleNorm);
+    const maxRadius = Math.max(2.0, (2.2 + (1 - densityNorm) * 2.1) * scaleNorm);
 
-    const anchors: Array<{ x: number; y: number; grad: number; r: number; g: number; b: number }> = [];
+    const anchors: Array<{ x: number; y: number; grad: number; vis: number }> = [];
     let accepted = 0;
 
     for (let i = 0; i < maxAttempts && accepted < targetDots; i++) {
       if (i > 0 && i % 4000 === 0) {
         onProgress?.({
           stageIndex: 3,
-          stageLabel: "Sampling weighted particle stipple field",
-          progress: 0.42 + (accepted / targetDots) * 0.42,
+          stageLabel: "Sampling weighted stipple particles",
+          progress: 0.35 + (accepted / targetDots) * 0.48,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       const nx = rng();
       const ny = rng();
+      const { visibility, boost } = evaluateSpatialWeights(nx, ny, params, pMask, fMask);
+      if (rng() > visibility) continue;
+
       const sp = sampleField(field, nx, ny);
       const tw = toneWeight(sp.luma, palette.isDarkCanvas);
-      const prob = Math.pow(tw, 1.35) * 0.85 + sp.grad * 0.55;
+      const prob = Math.min(1, (Math.pow(tw, 1.32) * 0.85 + sp.grad * 0.55) * boost);
       if (rng() > prob) continue;
 
       const px = nx * outW;
       const py = ny * outH;
       const radius = minRadius + Math.pow(tw, 1.2) * (maxRadius - minRadius);
-      const alpha = clamp01(0.32 + tw * 0.62);
+      const alpha = clamp01((0.3 + tw * 0.64) * visibility);
       const isAccent =
         params.colorMode === "cobalt-accent" ? sp.grad > 0.5 && rng() < 0.35 : false;
+      const col = resolveStrokeColor(palette, params.colorMode, sp, isAccent, alpha);
 
-      ctx.fillStyle = resolveStrokeColor(palette, params.colorMode, sp, isAccent, alpha);
+      ctx.fillStyle = col.rgba;
       ctx.beginPath();
       ctx.arc(px, py, radius, 0, Math.PI * 2);
       ctx.fill();
+      svg?.addCircle(px, py, radius, col.hex, alpha);
 
-      // Store high-gradient points for delicate orbital field arcs
-      if (sp.grad > 0.3 && anchors.length < 950 && rng() < 0.16) {
-        anchors.push({ x: px, y: py, grad: sp.grad, r: sp.r, g: sp.g, b: sp.b });
+      if (sp.grad > 0.3 && anchors.length < 850 && rng() < 0.16) {
+        anchors.push({ x: px, y: py, grad: sp.grad, vis: visibility });
       }
       accepted++;
       primitivesCount++;
     }
 
-    // Subtle curved tangent whiskers / constellation field lines
-    ctx.lineWidth = Math.max(0.45, 0.58 * scaleNorm);
+    ctx.lineWidth = Math.max(0.45, 0.56 * scaleNorm);
     for (const pt of anchors) {
       const sp = sampleField(field, pt.x / outW, pt.y / outH);
-      const arcLen = (14 + pt.grad * 42) * scaleNorm;
+      const arcLen = (14 + pt.grad * 40) * scaleNorm;
       const cx = pt.x + sp.tx * arcLen * 0.5 - sp.ty * arcLen * 0.22;
       const cy = pt.y + sp.ty * arcLen * 0.5 + sp.tx * arcLen * 0.22;
       const ex = pt.x + sp.tx * arcLen;
       const ey = pt.y + sp.ty * arcLen;
-      ctx.strokeStyle = resolveStrokeColor(
+      const alpha = 0.26 * pt.vis;
+      const col = resolveStrokeColor(
         palette,
         params.colorMode,
         sp,
         params.colorMode === "cobalt-accent" && rng() < 0.45,
-        0.28
+        alpha
       );
+      ctx.strokeStyle = col.rgba;
       ctx.beginPath();
       ctx.moveTo(pt.x, pt.y);
       ctx.quadraticCurveTo(cx, cy, ex, ey);
       ctx.stroke();
+      svg?.addPath(`M${fmt(pt.x)} ${fmt(pt.y)} Q${fmt(cx)} ${fmt(cy)} ${fmt(ex)} ${fmt(ey)}`, col.hex, Math.max(0.45, 0.56 * scaleNorm), alpha);
       primitivesCount++;
     }
   }
@@ -1092,60 +1228,51 @@ export async function runGenerativePipeline(
   // 5. GEOMETRIC ART: Exact Delaunay Triangulation Mesh
   // ---------------------------------------------------------
   else if (params.presetId === "geometric-art") {
-    const vertexBudget = Math.round((380 + densityNorm * 950) * Math.min(1.5, mult));
+    const vertexBudget = Math.round((360 + densityNorm * 820) * Math.min(1.4, mult));
     const pts: Point2D[] = [];
+    const borderSteps = Math.max(6, Math.round(7 + densityNorm * 7));
 
-    // Lock clean border corners & frame anchors
-    const borderSteps = Math.max(6, Math.round(8 + densityNorm * 8));
     for (let i = 0; i <= borderSteps; i++) {
       const u = i / borderSteps;
-      const samples = [
+      for (const [bx, by] of [
         [u * outW, 0],
         [u * outW, outH],
         [0, u * outH],
         [outW, u * outH],
-      ];
-      for (const [bx, by] of samples) {
+      ]) {
         const sp = sampleField(field, bx / outW, by / outH);
         pts.push({ x: bx, y: by, r: sp.r, g: sp.g, b: sp.b, luma: sp.luma, grad: sp.grad });
       }
     }
 
-    // Importance-sampled interior vertices biased strongly toward sharp gradients / edges
     let attempts = 0;
     while (pts.length < vertexBudget && attempts < vertexBudget * 14) {
       attempts++;
       const nx = rng();
       const ny = rng();
+      const { visibility, boost } = evaluateSpatialWeights(nx, ny, params, pMask, fMask);
+      if (rng() > visibility) continue;
       const sp = sampleField(field, nx, ny);
-      const prob = 0.08 + Math.pow(sp.grad, 0.9) * 0.92 + (1 - structNorm) * 0.12;
+      const prob = Math.min(1, (0.07 + Math.pow(sp.grad, 0.88) * 0.92 + (1 - structNorm) * 0.12) * boost);
       if (rng() > prob) continue;
-      pts.push({
-        x: nx * outW,
-        y: ny * outH,
-        r: sp.r,
-        g: sp.g,
-        b: sp.b,
-        luma: sp.luma,
-        grad: sp.grad,
-      });
+      pts.push({ x: nx * outW, y: ny * outH, r: sp.r, g: sp.g, b: sp.b, luma: sp.luma, grad: sp.grad });
     }
 
-    onProgress?.({ stageIndex: 3, stageLabel: "Computing Delaunay triangulation", progress: 0.6 });
-    await yieldFrame();
+    onProgress?.({ stageIndex: 3, stageLabel: "Computing Delaunay triangulation", progress: 0.56 });
+    await yieldTask();
     checkAbort();
 
     const triangles = delaunayTriangulate(pts, outW, outH);
-    const facetFillStrength = clamp01(0.28 + (1 - detailNorm) * 0.35);
+    const facetFillStrength = clamp01(0.26 + (1 - detailNorm) * 0.34);
 
     for (let t = 0; t < triangles.length; t++) {
       if (t % 300 === 0 && t > 0) {
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Rendering parametric wireframe facets",
-          progress: 0.68 + (t / triangles.length) * 0.22,
+          progress: 0.65 + (t / triangles.length) * 0.25,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       const tri = triangles[t];
@@ -1154,39 +1281,50 @@ export async function runGenerativePipeline(
       const C = pts[tri.c];
       const mx = (A.x + B.x + C.x) / 3;
       const my = (A.y + B.y + C.y) / 3;
+      const { visibility } = evaluateSpatialWeights(mx / outW, my / outH, params, pMask, fMask);
+      if (visibility < 0.08) continue;
+
       const sp = sampleField(field, mx / outW, my / outH);
       const tw = toneWeight(sp.smooth, palette.isDarkCanvas);
+
+      let fillHex = "#000000";
+      let fillAlpha = 0;
+      if (params.colorMode === "full-spectral") {
+        fillHex = rgbToHex(sp.r, sp.g, sp.b);
+        fillAlpha = facetFillStrength * 0.62 * visibility;
+      } else {
+        const shade = palette.isDarkCanvas ? Math.round(16 + tw * 58) : Math.round(244 - tw * 62);
+        fillHex = rgbToHex(shade, shade, shade + (palette.isDarkCanvas ? 6 : 0));
+        fillAlpha = facetFillStrength * 0.42 * visibility;
+      }
+
+      const isAccent =
+        params.colorMode === "cobalt-accent"
+          ? sp.grad > 0.38 && rng() < 0.36
+          : sp.grad > 0.56;
+      const strokeAlpha = clamp01((0.18 + tw * 0.55 + sp.grad * 0.35) * visibility);
+      const lw = Math.max(0.55, (isAccent ? 1.15 : 0.72) * scaleNorm);
+      const col = resolveStrokeColor(palette, params.colorMode, sp, isAccent, strokeAlpha);
 
       ctx.beginPath();
       ctx.moveTo(A.x, A.y);
       ctx.lineTo(B.x, B.y);
       ctx.lineTo(C.x, C.y);
       ctx.closePath();
-
-      // Subtle architectural facet plane shading
-      if (params.colorMode === "full-spectral") {
-        ctx.fillStyle = rgbaStr(sp.r, sp.g, sp.b, facetFillStrength * 0.65);
-      } else {
-        const shade = palette.isDarkCanvas
-          ? Math.round(16 + tw * 58)
-          : Math.round(244 - tw * 62);
-        ctx.fillStyle = rgbaStr(shade, shade, shade + (palette.isDarkCanvas ? 6 : 0), facetFillStrength * 0.42);
-      }
+      ctx.fillStyle = rgbaStr(...hexToRgb(fillHex), fillAlpha);
       ctx.fill();
-
-      const isAccent =
-        params.colorMode === "cobalt-accent"
-          ? sp.grad > 0.38 && rng() < 0.36
-          : sp.grad > 0.56;
-      ctx.strokeStyle = resolveStrokeColor(
-        palette,
-        params.colorMode,
-        sp,
-        isAccent,
-        clamp01(0.2 + tw * 0.55 + sp.grad * 0.35)
-      );
-      ctx.lineWidth = Math.max(0.55, (isAccent ? 1.15 : 0.72) * scaleNorm);
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.stroke();
+
+      svg?.addPolygon(
+        `${fmt(A.x)},${fmt(A.y)} ${fmt(B.x)},${fmt(B.y)} ${fmt(C.x)},${fmt(C.y)}`,
+        fillHex,
+        fillAlpha,
+        col.hex,
+        lw,
+        strokeAlpha
+      );
       primitivesCount++;
     }
   }
@@ -1195,8 +1333,8 @@ export async function runGenerativePipeline(
   // 6. BOTANICAL GENERATIVE: Golden-Angle Phyllotaxis + Veins
   // ---------------------------------------------------------
   else if (params.presetId === "botanical-generative") {
-    const goldenAngle = Math.PI * (3 - Math.sqrt(5)); // 137.50776 deg
-    const seedCount = Math.round((420 + densityNorm * 1150) * mult * 0.9);
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    const seedCount = Math.round((400 + densityNorm * 1050) * mult * 0.9);
     const maxR = Math.hypot(outW, outH) * 0.54;
     const cx = outW * 0.5;
     const cy = outH * 0.5;
@@ -1206,9 +1344,9 @@ export async function runGenerativePipeline(
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Growing phyllotaxis vein networks",
-          progress: 0.42 + (i / seedCount) * 0.44,
+          progress: 0.35 + (i / seedCount) * 0.52,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       const r = Math.sqrt((i + 1) / seedCount) * maxR;
@@ -1217,28 +1355,34 @@ export async function runGenerativePipeline(
       const sy = cy + Math.sin(theta) * r;
       if (sx < 0 || sy < 0 || sx >= outW || sy >= outH) continue;
 
+      const { visibility, boost } = evaluateSpatialWeights(sx / outW, sy / outH, params, pMask, fMask);
+      if (rng() > visibility) continue;
+
       const sp = sampleField(field, sx / outW, sy / outH);
-      const tw = toneWeight(sp.smooth, palette.isDarkCanvas);
+      const tw = toneWeight(sp.smooth, palette.isDarkCanvas) * boost;
       if (tw + sp.grad * 0.5 < 0.16 && rng() > 0.2) continue;
 
-      // Grow organic curved stem / vein spline following local edge tangents
-      const steps = Math.round(12 + detailNorm * 24 + tw * 14);
+      const steps = Math.round(12 + detailNorm * 22 + Math.min(1.3, tw) * 12);
       const stepLen = Math.max(2.5, (4.8 - detailNorm * 1.4) * scaleNorm);
       let px = sx;
       let py = sy;
       let vx = sp.tx;
       let vy = sp.ty;
-
-      ctx.strokeStyle = resolveStrokeColor(
+      const alpha = clamp01((0.2 + tw * 0.55) * visibility);
+      const lw = Math.max(0.5, (0.5 + Math.min(1.3, tw) * 1.05) * scaleNorm);
+      const col = resolveStrokeColor(
         palette,
         params.colorMode,
         sp,
         params.colorMode === "cobalt-accent" ? sp.grad > 0.48 : false,
-        clamp01(0.22 + tw * 0.58)
+        alpha
       );
-      ctx.lineWidth = Math.max(0.5, (0.52 + tw * 1.1) * scaleNorm);
+
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.beginPath();
       ctx.moveTo(px, py);
+      let dStr = svg ? `M${fmt(px)} ${fmt(py)}` : "";
 
       for (let s = 0; s < steps; s++) {
         const curr = sampleField(field, px / outW, py / outH);
@@ -1256,33 +1400,30 @@ export async function runGenerativePipeline(
         py += vy * stepLen;
         if (px < 0 || py < 0 || px >= outW || py >= outH) break;
         ctx.lineTo(px, py);
+        if (svg && s % 2 === 0) dStr += ` L${fmt(px)} ${fmt(py)}`;
       }
       ctx.stroke();
+      svg?.addPath(dStr, col.hex, lw, alpha);
 
-      // Botanical stipple node at origin of strong veins
       if (tw > 0.35 || sp.grad > 0.4) {
-        const dotR = Math.max(0.9, (0.9 + tw * 2.2) * scaleNorm);
-        ctx.fillStyle = resolveStrokeColor(
-          palette,
-          params.colorMode,
-          sp,
-          sp.grad > 0.45,
-          clamp01(0.38 + tw * 0.55)
-        );
+        const dotR = Math.max(0.9, (0.9 + Math.min(1.4, tw) * 2.0) * scaleNorm);
+        const dotCol = resolveStrokeColor(palette, params.colorMode, sp, sp.grad > 0.45, alpha);
+        ctx.fillStyle = dotCol.rgba;
         ctx.beginPath();
         ctx.arc(sx, sy, dotR, 0, Math.PI * 2);
         ctx.fill();
+        svg?.addCircle(sx, sy, dotR, dotCol.hex, alpha);
       }
       primitivesCount++;
     }
   }
 
   // ---------------------------------------------------------
-  // 7. ABSTRACT PROCEDURAL: Curl-Noise Ribbons + Moiré Arcs
+  // 7. ABSTRACT PROCEDURAL: Curl-Noise Ribbons + Moiré
   // ---------------------------------------------------------
-  else {
-    const ribbons = Math.round((680 + densityNorm * 1650) * mult * 0.9);
-    const steps = Math.round(28 + detailNorm * 46);
+  else if (params.presetId === "abstract-procedural") {
+    const ribbons = Math.round((640 + densityNorm * 1500) * mult * 0.88);
+    const steps = Math.round(26 + detailNorm * 42);
     const stepLen = Math.max(2.6, (5.8 - detailNorm * 1.6) * scaleNorm);
     const freqScale = 0.0018 + (1 - structNorm) * 0.0022;
 
@@ -1291,21 +1432,25 @@ export async function runGenerativePipeline(
         onProgress?.({
           stageIndex: 3,
           stageLabel: "Tracing curl-noise procedural ribbons",
-          progress: 0.42 + (i / ribbons) * 0.46,
+          progress: 0.35 + (i / ribbons) * 0.54,
         });
-        await yieldFrame();
+        await yieldTask();
         checkAbort();
       }
       let px = rng() * outW;
       let py = rng() * outH;
+      const { visibility, boost } = evaluateSpatialWeights(px / outW, py / outH, params, pMask, fMask);
+      if (rng() > visibility) continue;
+
       const origin = sampleField(field, px / outW, py / outH);
-      const tw = toneWeight(origin.smooth, palette.isDarkCanvas);
-      if (tw < 0.08 && rng() > 0.35) continue;
+      const tw = toneWeight(origin.smooth, palette.isDarkCanvas) * boost;
+      if (tw < 0.08 && rng() > 0.3) continue;
 
       let ldx = 1;
       let ldy = 0;
       ctx.beginPath();
       ctx.moveTo(px, py);
+      let dStr = svg ? `M${fmt(px)} ${fmt(py)}` : "";
 
       for (let s = 0; s < steps; s++) {
         const sp = sampleField(field, px / outW, py / outH);
@@ -1323,48 +1468,147 @@ export async function runGenerativePipeline(
         py += ldy * stepLen;
         if (px < 0 || py < 0 || px >= outW || py >= outH) break;
         ctx.lineTo(px, py);
+        if (svg && s % 2 === 0) dStr += ` L${fmt(px)} ${fmt(py)}`;
       }
 
       const isAccent =
         params.colorMode === "cobalt-accent" ? i % 5 === 0 : origin.grad > 0.48;
-      ctx.strokeStyle = resolveStrokeColor(
-        palette,
-        params.colorMode,
-        origin,
-        isAccent,
-        clamp01(0.14 + tw * 0.56)
-      );
-      ctx.lineWidth = Math.max(0.6, (0.75 + tw * 2.2) * scaleNorm);
+      const alpha = clamp01((0.14 + tw * 0.54) * visibility);
+      const lw = Math.max(0.6, (0.72 + Math.min(1.4, tw) * 2.0) * scaleNorm);
+      const col = resolveStrokeColor(palette, params.colorMode, origin, isAccent, alpha);
+      ctx.strokeStyle = col.rgba;
+      ctx.lineWidth = lw;
       ctx.stroke();
+      svg?.addPath(dStr, col.hex, lw, alpha);
       primitivesCount++;
     }
   }
 
-  // Optional crisp structural contour conditioning pass (like ControlNet Canny lock)
-  if (params.useEdgeConditioning) {
-    onProgress?.({ stageIndex: 4, stageLabel: "Locking structural contour pass", progress: 0.92 });
-    await yieldFrame();
+  // ---------------------------------------------------------
+  // 8. ASCII / BINARY ART: Matrix Glyph & 0/1 Luminance Map
+  // ---------------------------------------------------------
+  else if (params.presetId === "ascii-binary") {
+    const cellPx = Math.max(6, Math.min(28, Math.round(params.asciiGridSize * scaleNorm * 1.15)));
+    const charW = cellPx * 0.72;
+    const charH = cellPx * 1.05;
+    const cols = Math.floor(outW / charW);
+    const rows = Math.floor(outH / charH);
+    const offsetX = (outW - cols * charW) * 0.5;
+    const offsetY = (outH - rows * charH) * 0.5 + charH * 0.8;
+
+    const rawRamp = (params.asciiChars || DEFAULT_ASCII_RAMP).trimEnd();
+    const ramp = rawRamp.length >= 2 ? rawRamp : DEFAULT_ASCII_RAMP;
+    const isBinary = params.asciiMode === "binary";
+    const contrast = Math.max(0.6, Math.min(2.4, params.asciiContrast || 1.25));
+
+    ctx.font = `600 ${Math.max(6, Math.round(cellPx * 0.96))}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.textBaseline = "alphabetic";
+    ctx.textAlign = "center";
+
+    for (let r = 0; r < rows; r++) {
+      if (r % 16 === 0) {
+        onProgress?.({
+          stageIndex: 3,
+          stageLabel: isBinary ? "Encoding Binary 0/1 matrix" : "Mapping ASCII tonal ramp",
+          progress: 0.35 + (r / Math.max(1, rows)) * 0.58,
+        });
+        await yieldTask();
+        checkAbort();
+      }
+      const py = offsetY + r * charH;
+      const ny = clamp01(py / outH);
+      let rowSvgBuffer = "";
+
+      for (let c = 0; c < cols; c++) {
+        const px = offsetX + (c + 0.5) * charW;
+        const nx = clamp01(px / outW);
+        const { visibility, boost } = evaluateSpatialWeights(nx, ny, params, pMask, fMask);
+
+        const sp = sampleField(field, nx, ny);
+        let tw = toneWeight(sp.smooth, palette.isDarkCanvas);
+        // Apply adjustable contrast pivot around 0.5 + facial feature boost
+        tw = clamp01((tw - 0.5) * contrast + 0.5 + sp.grad * 0.28 * (boost - 1));
+
+        // Skip empty dark background cells when isolating person
+        if (visibility < 0.08 && params.isolateBackground) {
+          rowSvgBuffer += " ";
+          continue;
+        }
+
+        // Density gating for sparse creative control
+        if (tw < (1 - densityNorm) * 0.32 && !isBinary) {
+          rowSvgBuffer += " ";
+          continue;
+        }
+
+        let glyph = " ";
+        if (isBinary) {
+          // Use tone + deterministic edge bias to place "1" in primary contours & "0" in midtones
+          if (tw < 0.14) {
+            rowSvgBuffer += " ";
+            continue;
+          }
+          glyph = tw + sp.grad * 0.25 > 0.52 || (rng() < tw * 0.35) ? "1" : "0";
+        } else {
+          // Dense characters at start of ramp for bright-on-dark or dark-on-light
+          const idx = Math.min(ramp.length - 1, Math.max(0, Math.round((1 - tw) * (ramp.length - 1))));
+          glyph = ramp[idx] ?? " ";
+        }
+
+        if (glyph === " ") {
+          rowSvgBuffer += " ";
+          continue;
+        }
+
+        const alpha = clamp01((0.26 + tw * 0.74) * visibility);
+        const isAccent =
+          sp.grad > 0.45 && (params.colorMode === "cobalt-accent" || params.colorMode === "terminal-green");
+        const col = resolveStrokeColor(palette, params.colorMode, sp, isAccent, alpha);
+
+        ctx.fillStyle = col.rgba;
+        ctx.fillText(glyph, px, py);
+        primitivesCount++;
+
+        if (svg) {
+          if (params.colorMode === "full-spectral" || isAccent) {
+            svg.addText(px - charW * 0.32, py, glyph, col.hex, cellPx * 0.92, alpha);
+          } else {
+            rowSvgBuffer += glyph;
+          }
+        }
+      }
+
+      if (svg && rowSvgBuffer.trim().length > 0 && params.colorMode !== "full-spectral") {
+        svg.addText(
+          offsetX,
+          py,
+          rowSvgBuffer,
+          palette.inkPrimary,
+          cellPx * 0.92,
+          0.9
+        );
+      }
+    }
+  }
+
+  // Optional crisp Sobel/Canny contour ink pass (skipped on ASCII mode to preserve clean typography)
+  if (params.useEdgeConditioning && params.presetId !== "ascii-binary") {
+    onProgress?.({ stageIndex: 4, stageLabel: "Locking structural contour pass", progress: 0.94 });
+    await yieldTask();
     checkAbort();
-    drawEdgeContourOverlay(
-      ctx,
-      field,
-      outW,
-      outH,
-      palette,
-      params.colorMode,
-      params.structuralPreservation / 100
-    );
+    drawEdgeContourOverlay(ctx, field, outW, outH, palette, params, pMask, fMask);
   }
 
   onProgress?.({ stageIndex: 4, stageLabel: "Encoding final static artwork", progress: 0.98 });
-  await yieldFrame();
-  const dataUrl = canvas.toDataURL("image/png");
+  await yieldTask();
 
+  const blob = await canvasToBlob(canvas, "image/png");
   return {
-    dataUrl,
+    blob,
     width: outW,
     height: outH,
     elapsedMs: Math.round(performance.now() - startedAt),
     primitivesCount,
+    svgContent: svg ? svg.build() : undefined,
   };
 }

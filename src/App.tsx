@@ -138,7 +138,8 @@ export default function App() {
         engineMode: payload.currentParams.engineMode,
         sourceDataUrl: payload.src,
         generatedDataUrl: payload.gen,
-        edgeMapDataUrl: payload.edge ?? undefined,
+        edgeMapDataUrl:
+          payload.edge && !payload.edge.startsWith("blob:") ? payload.edge : undefined,
         params: payload.currentParams,
         sourceMeta: payload.meta,
         elapsedMs: payload.elapsedMs,
@@ -154,7 +155,11 @@ export default function App() {
     setSourceDataUrl(project.sourceDataUrl);
     setSourceMeta(project.sourceMeta);
     setGeneratedDataUrl(project.generatedDataUrl);
-    setEdgeMapDataUrl(project.edgeMapDataUrl ?? null);
+    setEdgeMapDataUrl(
+      project.edgeMapDataUrl && !project.edgeMapDataUrl.startsWith("blob:")
+        ? project.edgeMapDataUrl
+        : null
+    );
     setParams({
       ...createDefaultParams(),
       ...project.params,

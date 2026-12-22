@@ -99,9 +99,9 @@ export function HomePage({
                 <strong className="font-medium text-emerald-400">Local & Offline Ready</strong>
               </span>
               <span aria-hidden="true">·</span>
-              <span>7 mathematical algorithms</span>
+              <span>8 local algorithms incl. ASCII/Binary</span>
               <span aria-hidden="true">·</span>
-              <span>Up to 4K static export</span>
+              <span>4K PNG & SVG vector export</span>
               <span aria-hidden="true">·</span>
               <button
                 type="button"
@@ -148,7 +148,7 @@ export function HomePage({
             onClick={() => onStartWorkspace()}
             className="text-sm font-medium text-slate-300 transition-colors hover:text-white cursor-pointer whitespace-nowrap"
           >
-            Explore all 7 algorithms →
+            Explore all 8 algorithms →
           </button>
         </div>
 

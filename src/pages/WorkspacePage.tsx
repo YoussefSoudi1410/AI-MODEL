@@ -6,6 +6,7 @@ import {
   Copy,
   Dices,
   Download,
+  FileCode2,
   ImagePlus,
   Loader2,
   Maximize2,
@@ -14,17 +15,22 @@ import {
   Upload,
 } from "lucide-react";
 import type {
+  AsciiSubMode,
   AspectRatioOption,
   ColorModeId,
+  EdgeMapMode,
   EngineModeId,
   GenerationParams,
+  MaskBuffer,
   OutputResolution,
   PresetId,
   SourceImageMeta,
   StudioSettings,
+  VisionEngineSource,
 } from "../types/studio.ts";
 import {
   COLOR_MODES,
+  DEFAULT_ASCII_RAMP,
   ENGINE_MODES,
   SHOWCASE_IMAGES,
   STUDIO_PRESETS,
@@ -32,14 +38,15 @@ import {
   getEngineModeById,
   getPresetById,
 } from "../lib/presets.ts";
-import { extractStructuralEdgeMap } from "../lib/edgeDetection.ts";
-import { runGenerativePipeline } from "../lib/generativeEngine.ts";
+import { GenerativeWorkerClient } from "../lib/workerClient.ts";
+import { analyzeVisionMasks, disposeVisionModels } from "../lib/visionAi.ts";
 import {
   copyImageToClipboard,
   exportImageDataUrl,
   formatBytes,
   loadImageUrlAsDataUrl,
   readImageFile,
+  triggerTextDownload,
 } from "../lib/imageUtils.ts";
 import { PresetGlyph } from "../components/PresetGlyph.tsx";
 import { BeforeAfterCompare } from "../components/BeforeAfterCompare.tsx";
@@ -80,6 +87,18 @@ const ASPECT_OPTIONS: Array<{ value: AspectRatioOption; label: string }> = [
   { value: "9:16", label: "9:16" },
 ];
 
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") resolve(reader.result);
+      else reject(new Error("Could not encode image blob."));
+    };
+    reader.onerror = () => reject(new Error("Failed reading image blob."));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function WorkspacePage({
   params,
   onParamsChange,
@@ -97,15 +116,24 @@ export function WorkspacePage({
   onResetWorkspace,
 }: WorkspacePageProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const workerRef = useRef<GenerativeWorkerClient | null>(null);
+  const edgeObjectUrlRef = useRef<string | null>(null);
+  const cachedMasksRef = useRef<{
+    sourceKey: string;
+    personMask?: MaskBuffer;
+    faceBoostMask?: MaskBuffer;
+  } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
 
+  const [workerActive, setWorkerActive] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [leftPreviewMode, setLeftPreviewMode] = useState<"original" | "edge">("original");
   const [viewMode, setViewMode] = useState<CanvasViewMode>(generatedDataUrl ? "split" : "original");
   const [edgeCoverage, setEdgeCoverage] = useState<number | null>(null);
   const [isExtractingEdge, setIsExtractingEdge] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [stageLabel, setStageLabel] = useState("Preparing local engine...");
+  const [isExporting, setIsExporting] = useState(false);
+  const [stageLabel, setStageLabel] = useState("Ready");
   const [progressPct, setProgressPct] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
@@ -113,12 +141,63 @@ export function WorkspacePage({
   const [savedFlag, setSavedFlag] = useState(false);
   const [copiedFlag, setCopiedFlag] = useState(false);
 
-  const showNotice = useCallback((text: string) => {
-    setFeedbackMsg(text);
-    window.setTimeout(() => setFeedbackMsg((cur) => (cur === text ? null : cur)), 2800);
+  // Vision AI live status
+  const [visionStatus, setVisionStatus] = useState<VisionEngineSource>("idle");
+  const [visionNotice, setVisionNotice] = useState<string | null>(null);
+  const [personSource, setPersonSource] = useState<"mediapipe" | "heuristic" | null>(null);
+  const [faceSource, setFaceSource] = useState<"mediapipe" | "heuristic" | null>(null);
+
+  // Initialize Web Worker and clean up EVERY resource (Worker, ObjectURLs, MediaPipe WASM) on unmount
+  useEffect(() => {
+    const client = new GenerativeWorkerClient();
+    workerRef.current = client;
+    setWorkerActive(client.isWorkerActive);
+
+    return () => {
+      client.destroy();
+      workerRef.current = null;
+      if (edgeObjectUrlRef.current) {
+        URL.revokeObjectURL(edgeObjectUrlRef.current);
+        edgeObjectUrlRef.current = null;
+      }
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      disposeVisionModels();
+    };
   }, []);
 
-  // Live Sobel/Canny contour map extraction in browser whenever source or structuralPreservation updates
+  // Clear cached masks whenever source image changes
+  useEffect(() => {
+    cachedMasksRef.current = null;
+    setPersonSource(null);
+    setFaceSource(null);
+    setVisionNotice(null);
+    if (!params.isolateBackground && !params.boostFaceFeatures) {
+      setVisionStatus("idle");
+    }
+  }, [sourceDataUrl]);
+
+  // Free MediaPipe WASM memory promptly if user switches both AI toggles off
+  useEffect(() => {
+    if (!params.isolateBackground && !params.boostFaceFeatures) {
+      disposeVisionModels();
+      setVisionStatus("idle");
+      setPersonSource(null);
+      setFaceSource(null);
+      setVisionNotice(null);
+    }
+  }, [params.isolateBackground, params.boostFaceFeatures]);
+
+  const showNotice = useCallback((text: string) => {
+    setFeedbackMsg(text);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setFeedbackMsg((cur) => (cur === text ? null : cur));
+    }, 2800);
+  }, []);
+
+  // Debounced Web Worker structure map extraction (Bilateral + CLAHE + Edges/Grayscale/Depth)
   useEffect(() => {
     if (!sourceDataUrl) {
       onEdgeMapUpdated(null);
@@ -128,34 +207,113 @@ export function WorkspacePage({
 
     let cancelled = false;
     const handle = window.setTimeout(async () => {
+      const client = workerRef.current;
+      if (!client) return;
       setIsExtractingEdge(true);
       try {
-        const res = await extractStructuralEdgeMap(sourceDataUrl, params.structuralPreservation);
-        if (!cancelled) {
-          onEdgeMapUpdated(res.dataUrl);
-          setEdgeCoverage(res.edgeCoveragePct);
+        const res = await client.computeEdgeMap(sourceDataUrl, {
+          structuralPreservation: params.structuralPreservation,
+          mapMode: params.edgeMapMode,
+          useBilateralFilter: params.useBilateralFilter,
+          useClahe: params.useClahe,
+        });
+        if (cancelled) return;
+
+        // Swap ObjectURL safely with revocation to eliminate RAM leaks
+        const nextObjUrl = URL.createObjectURL(res.blob);
+        if (edgeObjectUrlRef.current) {
+          URL.revokeObjectURL(edgeObjectUrlRef.current);
         }
-      } catch {
+        edgeObjectUrlRef.current = nextObjUrl;
+        onEdgeMapUpdated(nextObjUrl);
+        setEdgeCoverage(res.edgeCoveragePct);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
         if (!cancelled) {
-          onEdgeMapUpdated(null);
           setEdgeCoverage(null);
         }
       } finally {
         if (!cancelled) setIsExtractingEdge(false);
       }
-    }, 150);
+    }, 160);
 
     return () => {
       cancelled = true;
       window.clearTimeout(handle);
+      workerRef.current?.cancelChannel("edge");
     };
-  }, [sourceDataUrl, params.structuralPreservation, onEdgeMapUpdated]);
+  }, [
+    sourceDataUrl,
+    params.structuralPreservation,
+    params.edgeMapMode,
+    params.useBilateralFilter,
+    params.useClahe,
+    onEdgeMapUpdated,
+  ]);
 
   useEffect(() => {
     if (generatedDataUrl && viewMode === "original") {
       setViewMode("split");
     }
   }, [generatedDataUrl]);
+
+  const ensureVisionMasks = useCallback(async (): Promise<{
+    personMask?: MaskBuffer;
+    faceBoostMask?: MaskBuffer;
+  }> => {
+    if (!sourceDataUrl || (!params.isolateBackground && !params.boostFaceFeatures)) {
+      return {};
+    }
+
+    const cacheKey = `${sourceDataUrl.slice(0, 64)}_${sourceDataUrl.length}`;
+    const cached = cachedMasksRef.current;
+    const needPerson = params.isolateBackground && !cached?.personMask;
+    const needFace = params.boostFaceFeatures && !cached?.faceBoostMask;
+
+    if (cached && cached.sourceKey === cacheKey && !needPerson && !needFace) {
+      return {
+        personMask: params.isolateBackground ? cached.personMask : undefined,
+        faceBoostMask: params.boostFaceFeatures ? cached.faceBoostMask : undefined,
+      };
+    }
+
+    setVisionStatus("loading");
+    setStageLabel("Running lightweight local AI vision...");
+    try {
+      const visionRes = await analyzeVisionMasks(sourceDataUrl, {
+        isolateBackground: needPerson || (params.isolateBackground && cached?.sourceKey !== cacheKey),
+        boostFaceFeatures: needFace || (params.boostFaceFeatures && cached?.sourceKey !== cacheKey),
+      });
+
+      const merged = {
+        sourceKey: cacheKey,
+        personMask:
+          visionRes.personMask ??
+          (cached?.sourceKey === cacheKey ? cached.personMask : undefined),
+        faceBoostMask:
+          visionRes.faceBoostMask ??
+          (cached?.sourceKey === cacheKey ? cached.faceBoostMask : undefined),
+      };
+      cachedMasksRef.current = merged;
+
+      if (visionRes.personSource) setPersonSource(visionRes.personSource);
+      if (visionRes.faceSource) setFaceSource(visionRes.faceSource);
+      setVisionNotice(visionRes.notice ?? null);
+      setVisionStatus(
+        visionRes.personSource === "mediapipe" || visionRes.faceSource === "mediapipe"
+          ? "mediapipe"
+          : "heuristic"
+      );
+
+      return {
+        personMask: params.isolateBackground ? merged.personMask : undefined,
+        faceBoostMask: params.boostFaceFeatures ? merged.faceBoostMask : undefined,
+      };
+    } catch {
+      setVisionStatus("error");
+      return {};
+    }
+  }, [sourceDataUrl, params.isolateBackground, params.boostFaceFeatures]);
 
   const handleFile = async (file: File) => {
     setErrorMsg(null);
@@ -198,15 +356,16 @@ export function WorkspacePage({
   };
 
   const handleCancelGeneration = () => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
+    workerRef.current?.cancelChannel("render");
     setIsGenerating(false);
     setProgressPct(0);
+    setStageLabel("Cancelled");
     showNotice("Generation cancelled");
   };
 
+  // Preview render (fast <= 1024px inside Web Worker)
   const handleGenerate = async () => {
-    if (!sourceDataUrl || !sourceMeta) {
+    if (!sourceDataUrl || !sourceMeta || !workerRef.current) {
       setErrorMsg("Upload an image (or load the sample study) before generating.");
       return;
     }
@@ -214,55 +373,134 @@ export function WorkspacePage({
     setErrorMsg(null);
     setIsGenerating(true);
     setProgressPct(4);
-    setStageLabel("Decoding & normalizing luminance");
+    setStageLabel("Preparing Web Worker...");
     setSavedFlag(false);
 
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
     try {
-      const result = await runGenerativePipeline(
-        sourceDataUrl,
-        params,
-        (info) => {
+      const masks = await ensureVisionMasks();
+      const res = await workerRef.current.renderArtwork(sourceDataUrl, params, {
+        isPreview: true,
+        requestSvg: false,
+        personMask: masks.personMask,
+        faceBoostMask: masks.faceBoostMask,
+        onProgress: (info) => {
           setStageLabel(info.stageLabel);
           setProgressPct(Math.round(info.progress * 100));
         },
-        controller.signal
-      );
+      });
 
+      const dataUrl = await blobToDataUrl(res.blob);
       onGenerated({
-        generatedDataUrl: result.dataUrl,
-        elapsedMs: result.elapsedMs,
+        generatedDataUrl: dataUrl,
+        elapsedMs: res.elapsedMs,
         edgeMapDataUrl,
-        primitivesCount: result.primitivesCount,
+        primitivesCount: res.primitivesCount,
       });
       setViewMode("split");
-      showNotice(`Rendered ${result.primitivesCount.toLocaleString()} primitives locally`);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        return;
-      }
-      setErrorMsg(
-        err instanceof Error ? err.message : "An unexpected error occurred during local rendering."
+      showNotice(
+        `Preview rendered (${res.width}×${res.height} · ${res.primitivesCount.toLocaleString()} primitives)`
       );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setErrorMsg(err instanceof Error ? err.message : "Local rendering failed.");
     } finally {
-      abortControllerRef.current = null;
       setIsGenerating(false);
       setProgressPct(0);
     }
   };
 
-  const handleExport = async (target: "generated" | "original", format: "png" | "jpeg", scale = 1) => {
-    const src = target === "generated" ? generatedDataUrl : sourceDataUrl;
-    if (!src) return;
+  // Full-resolution export render (PNG / JPEG / 2x) inside Web Worker
+  const handleFullResExport = async (
+    target: "generated" | "original",
+    format: "png" | "jpeg",
+    scale = 1
+  ) => {
     const baseName = (sourceMeta?.name.replace(/\.[^.]+$/, "") || "artwork").slice(0, 48);
-    const suffix = target === "generated" ? `${params.presetId}_${params.seed}` : "original";
+    if (target === "original") {
+      if (!sourceDataUrl) return;
+      try {
+        await exportImageDataUrl(sourceDataUrl, `${baseName}_original`, format, settings.jpegQuality, 1);
+        showNotice(`Exported original ${format.toUpperCase()}`);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed exporting original image.");
+      }
+      return;
+    }
+
+    if (!sourceDataUrl || !workerRef.current) return;
+    setErrorMsg(null);
+    setIsExporting(true);
+    setStageLabel(`Rendering full ${params.outputResolution} ${format.toUpperCase()}...`);
+    setProgressPct(6);
+
     try {
-      await exportImageDataUrl(src, `${baseName}_${suffix}`, format, settings.jpegQuality, scale);
-      showNotice(`Exported ${format.toUpperCase()}`);
+      const masks = await ensureVisionMasks();
+      const res = await workerRef.current.renderArtwork(sourceDataUrl, params, {
+        isPreview: false,
+        requestSvg: false,
+        personMask: masks.personMask,
+        faceBoostMask: masks.faceBoostMask,
+        onProgress: (info) => {
+          setStageLabel(info.stageLabel);
+          setProgressPct(Math.round(info.progress * 100));
+        },
+      });
+      const fullDataUrl = await blobToDataUrl(res.blob);
+      await exportImageDataUrl(
+        fullDataUrl,
+        `${baseName}_${params.presetId}_${params.outputResolution}_${params.seed}`,
+        format,
+        settings.jpegQuality,
+        scale
+      );
+      showNotice(`Exported ${Math.round(res.width * scale)}×${Math.round(res.height * scale)} ${format.toUpperCase()}`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed exporting image.");
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setErrorMsg(err instanceof Error ? err.message : "Failed full-resolution export.");
+    } finally {
+      setIsExporting(false);
+      setProgressPct(0);
+    }
+  };
+
+  // Vector SVG export (printable Illustrator / Inkscape output)
+  const handleExportSvg = async () => {
+    if (!sourceDataUrl || !workerRef.current) return;
+    setErrorMsg(null);
+    setIsExporting(true);
+    setStageLabel("Building clean vector SVG...");
+    setProgressPct(8);
+
+    try {
+      const masks = await ensureVisionMasks();
+      const res = await workerRef.current.renderArtwork(sourceDataUrl, params, {
+        isPreview: false,
+        requestSvg: true,
+        personMask: masks.personMask,
+        faceBoostMask: masks.faceBoostMask,
+        onProgress: (info) => {
+          setStageLabel(info.stageLabel);
+          setProgressPct(Math.round(info.progress * 100));
+        },
+      });
+
+      if (!res.svgContent) {
+        throw new Error("Vector SVG output was empty for this render.");
+      }
+
+      const baseName = (sourceMeta?.name.replace(/\.[^.]+$/, "") || "artwork").slice(0, 48);
+      triggerTextDownload(
+        `${baseName}_${params.presetId}_${params.seed}.svg`,
+        res.svgContent,
+        "image/svg+xml;charset=utf-8"
+      );
+      showNotice(`Exported SVG (${res.primitivesCount.toLocaleString()} vectors)`);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setErrorMsg(err instanceof Error ? err.message : "SVG export failed.");
+    } finally {
+      setIsExporting(false);
+      setProgressPct(0);
     }
   };
 
@@ -290,9 +528,10 @@ export function WorkspacePage({
 
   const activePreset = getPresetById(params.presetId);
   const activeEngine = getEngineModeById(params.engineMode);
+  const busy = isGenerating || isExporting;
 
   return (
-    <div className="mx-auto flex h-[calc(100vh-4rem)] min-h-[700px] max-w-[1600px] flex-col">
+    <div className="mx-auto flex h-[calc(100vh-4rem)] min-h-[720px] max-w-[1600px] flex-col">
       {/* Compact Workspace Sub-toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] bg-[#0F1218] px-5 py-2.5">
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
@@ -302,20 +541,26 @@ export function WorkspacePage({
           <span aria-hidden="true">·</span>
           <span>{activePreset.name}</span>
           <span aria-hidden="true">·</span>
-          <span>Local Processing</span>
+          <span>{workerActive ? "Web Worker (Offscreen)" : "Canvas 2D Fallback"}</span>
           {lastElapsedMs !== null && generatedDataUrl && (
             <>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 {(lastElapsedMs / 1000).toFixed(2)}s
-                {lastPrimitivesCount ? ` · ${lastPrimitivesCount.toLocaleString()} strokes` : ""}
+                {lastPrimitivesCount ? ` · ${lastPrimitivesCount.toLocaleString()} elements` : ""}
               </span>
             </>
           )}
         </div>
 
         <div className="flex items-center gap-2">
-          {feedbackMsg && (
+          {busy && (
+            <span className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums text-[#60A5FA] whitespace-nowrap">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              {progressPct}%
+            </span>
+          )}
+          {!busy && feedbackMsg && (
             <span className="mr-2 text-xs text-emerald-400 whitespace-nowrap">{feedbackMsg}</span>
           )}
           <button
@@ -330,8 +575,8 @@ export function WorkspacePage({
       </div>
 
       {/* Main 3-Panel Studio Grid */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[270px_minmax(0,1fr)_330px] lg:overflow-hidden">
-        {/* LEFT PANEL: Upload, Source Info, Structure Preview */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[276px_minmax(0,1fr)_340px] lg:overflow-hidden">
+        {/* LEFT PANEL: Upload, Pre-processing & Edge Map Options */}
         <aside className="studio-scroll flex flex-col gap-5 border-b border-white/[0.08] bg-[#11141A] p-4 lg:overflow-y-auto lg:border-b-0 lg:border-r">
           <div>
             <h2 className="text-xs font-semibold tracking-wide text-slate-300">Source Image</h2>
@@ -355,10 +600,8 @@ export function WorkspacePage({
               }`}
             >
               <Upload className="h-5 w-5 text-slate-400" />
-              <p className="mt-2 text-xs font-medium text-slate-200">
-                Drop PNG, JPEG, or WebP
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500">Processed offline in browser</p>
+              <p className="mt-2 text-xs font-medium text-slate-200">Drop PNG, JPEG, or WebP</p>
+              <p className="mt-0.5 text-[11px] text-slate-500">Preview scaled ≤1024px for speed</p>
               <div className="mt-3 flex flex-wrap justify-center gap-2">
                 <button
                   type="button"
@@ -390,7 +633,7 @@ export function WorkspacePage({
           </div>
 
           {sourceDataUrl && (
-            <div className="flex flex-col gap-2.5">
+            <div className="flex flex-col gap-3">
               <div className="flex items-center gap-1 rounded-md bg-[#0C0E12] p-1">
                 <button
                   type="button"
@@ -412,7 +655,7 @@ export function WorkspacePage({
                       : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  Edge Map
+                  Analysis Map
                 </button>
               </div>
 
@@ -427,13 +670,13 @@ export function WorkspacePage({
                 ) : edgeMapDataUrl ? (
                   <img
                     src={edgeMapDataUrl}
-                    alt="Extracted Sobel edge structure map"
+                    alt="Computed preprocessing analysis map"
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-contain"
                   />
                 ) : (
                   <div className="flex h-full items-center justify-center text-xs text-slate-500">
-                    Extracting edges...
+                    Computing map...
                   </div>
                 )}
                 {isExtractingEdge && leftPreviewMode === "edge" && (
@@ -443,62 +686,108 @@ export function WorkspacePage({
                 )}
               </div>
 
+              {/* Preprocessing Map Controls */}
+              <div className="space-y-2.5 border-t border-white/[0.08] pt-3">
+                <h3 className="text-[11px] font-semibold tracking-wide text-slate-300">
+                  Pre-processing & Map
+                </h3>
+
+                <div>
+                  <label htmlFor="edge-mode" className="block text-[11px] text-slate-400">
+                    Map type
+                  </label>
+                  <select
+                    id="edge-mode"
+                    value={params.edgeMapMode}
+                    onChange={(e) => {
+                      onParamsChange({ ...params, edgeMapMode: e.target.value as EdgeMapMode });
+                      setLeftPreviewMode("edge");
+                    }}
+                    className="mt-1 w-full rounded-md border border-white/[0.12] bg-[#0C0E12] px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="edges">Edges (Sobel + NMS)</option>
+                    <option value="grayscale-contrast">Grayscale Contrast (CLAHE)</option>
+                    <option value="inverted-depth">Inverted Depth-like Map</option>
+                  </select>
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={params.useBilateralFilter}
+                    onChange={(e) =>
+                      onParamsChange({ ...params, useBilateralFilter: e.target.checked })
+                    }
+                    className="mt-0.5 h-3.5 w-3.5 accent-[#2563EB]"
+                  />
+                  <span>
+                    <strong className="font-medium text-white">Bilateral filter</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Smooths skin noise while keeping edges crisp.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={params.useClahe}
+                    onChange={(e) => onParamsChange({ ...params, useClahe: e.target.checked })}
+                    className="mt-0.5 h-3.5 w-3.5 accent-[#2563EB]"
+                  />
+                  <span>
+                    <strong className="font-medium text-white">CLAHE local contrast</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Enhances eyes, nose, and lips in portraits.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={params.useEdgeConditioning}
+                    onChange={(e) =>
+                      onParamsChange({ ...params, useEdgeConditioning: e.target.checked })
+                    }
+                    className="mt-0.5 h-3.5 w-3.5 accent-[#2563EB]"
+                  />
+                  <span>
+                    <strong className="font-medium text-white">Contour ink overlay</strong>
+                    <span className="block text-[11px] text-slate-400">
+                      Draws sharp contour accents on final art.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
               {sourceMeta && (
                 <dl className="divide-y divide-white/[0.06] border-t border-white/[0.06] text-xs">
-                  <div className="flex justify-between py-2">
-                    <dt className="text-slate-400">Dimensions</dt>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Original</dt>
                     <dd className="font-mono tabular-nums text-slate-200">
                       {sourceMeta.width} × {sourceMeta.height}
                     </dd>
                   </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-slate-400">Aspect ratio</dt>
+                  <div className="flex justify-between py-1.5">
+                    <dt className="text-slate-400">Size · Ratio</dt>
                     <dd className="font-mono tabular-nums text-slate-200">
-                      {sourceMeta.aspectLabel}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-slate-400">Format</dt>
-                    <dd className="font-mono text-slate-200">
-                      {sourceMeta.mimeType.replace("image/", "").toUpperCase()}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between py-2">
-                    <dt className="text-slate-400">File size</dt>
-                    <dd className="font-mono tabular-nums text-slate-200">
-                      {formatBytes(sourceMeta.fileSizeBytes)}
+                      {formatBytes(sourceMeta.fileSizeBytes)} · {sourceMeta.aspectLabel}
                     </dd>
                   </div>
                   {edgeCoverage !== null && (
-                    <div className="flex justify-between py-2">
-                      <dt className="text-slate-400">Contour density</dt>
+                    <div className="flex justify-between py-1.5">
+                      <dt className="text-slate-400">Detail density</dt>
                       <dd className="font-mono tabular-nums text-slate-200">{edgeCoverage}%</dd>
                     </div>
                   )}
                 </dl>
               )}
-
-              <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-lg border border-white/[0.08] bg-[#0C0E12] p-3">
-                <input
-                  type="checkbox"
-                  checked={params.useEdgeConditioning}
-                  onChange={(e) =>
-                    onParamsChange({ ...params, useEdgeConditioning: e.target.checked })
-                  }
-                  className="mt-0.5 h-4 w-4 accent-[#2563EB]"
-                />
-                <span className="text-xs leading-relaxed text-slate-300">
-                  <strong className="font-medium text-white">Contour ink pass</strong>
-                  <span className="block text-[11px] text-slate-400">
-                    Locks non-max-suppressed Sobel edges over generated curves.
-                  </span>
-                </span>
-              </label>
             </div>
           )}
         </aside>
 
-        {/* CENTER PANEL: Canvas, Before/After Compare, Export Bar */}
+        {/* CENTER PANEL: Canvas, Before/After Compare, Full-Res & SVG Export Bar */}
         <main className="flex min-h-[460px] flex-col bg-[#090B0E]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#0C0E12] px-4 py-2.5">
             <div className="flex items-center gap-1 rounded-lg bg-[#141821] p-1">
@@ -507,7 +796,7 @@ export function WorkspacePage({
                   { id: "split", label: "Before / After", disabled: !sourceDataUrl || !generatedDataUrl },
                   { id: "generated", label: "Generated", disabled: !generatedDataUrl },
                   { id: "original", label: "Original", disabled: !sourceDataUrl },
-                  { id: "edge", label: "Edge Map", disabled: !edgeMapDataUrl },
+                  { id: "edge", label: "Analysis Map", disabled: !edgeMapDataUrl },
                 ] as Array<{ id: CanvasViewMode; label: string; disabled: boolean }>
               ).map((tab) => (
                 <button
@@ -526,40 +815,38 @@ export function WorkspacePage({
               ))}
             </div>
 
-            <div className="flex items-center gap-2">
-              {(generatedDataUrl || sourceDataUrl) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const src =
-                      viewMode === "original"
-                        ? sourceDataUrl
-                        : viewMode === "edge"
-                          ? edgeMapDataUrl
-                          : generatedDataUrl || sourceDataUrl;
-                    if (src) {
-                      setLightbox({
-                        src,
-                        title:
-                          viewMode === "original"
-                            ? sourceMeta?.name || "Original Image"
-                            : viewMode === "edge"
-                              ? "Sobel / Non-Max Suppression Edge Map"
-                              : `${activePreset.name} — Generated Artwork`,
-                        subtitle:
-                          viewMode === "generated" || viewMode === "split"
-                            ? `Seed ${params.seed} · ${params.outputResolution} · ${activeEngine.name}`
-                            : undefined,
-                      });
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.06] cursor-pointer whitespace-nowrap"
-                >
-                  <Maximize2 className="h-3.5 w-3.5" />
-                  Inspect
-                </button>
-              )}
-            </div>
+            {(generatedDataUrl || sourceDataUrl) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const src =
+                    viewMode === "original"
+                      ? sourceDataUrl
+                      : viewMode === "edge"
+                        ? edgeMapDataUrl
+                        : generatedDataUrl || sourceDataUrl;
+                  if (src) {
+                    setLightbox({
+                      src,
+                      title:
+                        viewMode === "original"
+                          ? sourceMeta?.name || "Original Image"
+                          : viewMode === "edge"
+                            ? `Analysis Map — ${params.edgeMapMode}`
+                            : `${activePreset.name} — Generated Artwork`,
+                      subtitle:
+                        viewMode === "generated" || viewMode === "split"
+                          ? `Seed ${params.seed} · ${params.outputResolution} · ${activeEngine.name}`
+                          : undefined,
+                    });
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.06] cursor-pointer whitespace-nowrap"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+                Inspect
+              </button>
+            )}
           </div>
 
           <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
@@ -572,8 +859,8 @@ export function WorkspacePage({
                   Upload a source image to begin
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-slate-400">
-                  Every transformation runs 100% locally in your browser using Gaussian filtering,
-                  Structure Tensor flow fields, Delaunay triangulation, stippling, and Bézier plotting.
+                  Heavy processing runs inside a Web Worker with preview downscaling so the
+                  interface stays smooth even on dual-core CPUs.
                 </p>
                 <div className="mt-6 flex flex-wrap justify-center gap-3">
                   <button
@@ -615,7 +902,7 @@ export function WorkspacePage({
                     viewMode === "generated"
                       ? "Generated algorithmic artwork"
                       : viewMode === "edge"
-                        ? "Structural edge contour map"
+                        ? "Preprocessed analysis map"
                         : "Original uploaded source image"
                   }
                   referrerPolicy="no-referrer"
@@ -624,27 +911,29 @@ export function WorkspacePage({
               </div>
             )}
 
-            {/* Live chunked local progress overlay */}
-            {isGenerating && (
-              <div className="absolute inset-4 flex flex-col items-center justify-center rounded-lg bg-[#090B0E]/85 p-6 text-center backdrop-blur-sm">
-                <Loader2 className="h-8 w-8 animate-spin text-[#3B82F6]" />
-                <p className="mt-4 font-display text-lg font-semibold text-white">{stageLabel}</p>
+            {/* Live Web Worker Progress Overlay */}
+            {busy && (
+              <div className="absolute inset-4 flex flex-col items-center justify-center rounded-lg bg-[#090B0E]/82 p-6 text-center backdrop-blur-sm">
+                <Loader2 className="h-7 w-7 animate-spin text-[#3B82F6]" />
+                <p className="mt-4 font-display text-base font-semibold text-white">{stageLabel}</p>
                 <p className="mt-1 font-mono text-xs tabular-nums text-slate-400">
-                  {activePreset.name} · {progressPct}% · {params.outputResolution}
+                  {activePreset.name} · {progressPct}% · {workerActive ? "Web Worker" : "Local Canvas"}
                 </p>
-                <div className="mt-5 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-white/[0.1]">
+                <div className="mt-4 h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-white/[0.1]">
                   <div
                     className="h-full rounded-full bg-[#2563EB] transition-all duration-150"
                     style={{ width: `${Math.max(4, progressPct)}%` }}
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={handleCancelGeneration}
-                  className="mt-6 rounded-lg border border-white/15 px-4 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.08] cursor-pointer"
-                >
-                  Cancel
-                </button>
+                {isGenerating && (
+                  <button
+                    type="button"
+                    onClick={handleCancelGeneration}
+                    className="mt-5 rounded-lg border border-white/15 px-4 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.08] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -668,38 +957,39 @@ export function WorkspacePage({
             </div>
           )}
 
-          {/* Export action bar */}
+          {/* Export action bar (Full-Res PNG/JPEG + Vector SVG) */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#0C0E12] px-4 py-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={!generatedDataUrl}
-                onClick={() => void handleExport("generated", "png", 1)}
+                disabled={!sourceDataUrl || busy}
+                onClick={() => void handleFullResExport("generated", "png", 1)}
                 className="inline-flex items-center gap-1.5 rounded-md bg-white/[0.09] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-white/[0.15] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
               >
                 <Download className="h-3.5 w-3.5" />
-                Export PNG
+                Export PNG ({params.outputResolution})
               </button>
               <button
                 type="button"
-                disabled={!generatedDataUrl}
-                onClick={() => void handleExport("generated", "jpeg", 1)}
+                disabled={!sourceDataUrl || busy}
+                onClick={() => void handleFullResExport("generated", "jpeg", 1)}
                 className="rounded-md border border-white/[0.12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
               >
                 Export JPEG
               </button>
               <button
                 type="button"
-                disabled={!generatedDataUrl}
-                onClick={() => void handleExport("generated", "png", 2)}
-                className="rounded-md border border-white/[0.12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+                disabled={!sourceDataUrl || busy}
+                onClick={() => void handleExportSvg()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#2563EB]/60 bg-[#2563EB]/12 px-3 py-1.5 text-xs font-medium text-[#93C5FD] transition-colors hover:bg-[#2563EB]/22 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
               >
-                2× Print PNG
+                <FileCode2 className="h-3.5 w-3.5" />
+                تصدير SVG
               </button>
               <button
                 type="button"
-                disabled={!sourceDataUrl}
-                onClick={() => void handleExport("original", "png", 1)}
+                disabled={!sourceDataUrl || busy}
+                onClick={() => void handleFullResExport("original", "png", 1)}
                 className="rounded-md border border-white/[0.12] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:bg-white/[0.06] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
               >
                 Save Original
@@ -713,7 +1003,11 @@ export function WorkspacePage({
                 onClick={() => void handleCopy()}
                 className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
               >
-                {copiedFlag ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedFlag ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
                 {copiedFlag ? "Copied" : "Copy"}
               </button>
               <button
@@ -723,16 +1017,16 @@ export function WorkspacePage({
                 className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.06] cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
               >
                 <BookmarkCheck className={`h-3.5 w-3.5 ${savedFlag ? "text-emerald-400" : ""}`} />
-                {savedFlag ? "Saved" : "Save Project"}
+                {savedFlag ? "Saved" : "Save"}
               </button>
             </div>
           </div>
         </main>
 
-        {/* RIGHT PANEL: Presets & Local Image-Processing Parameters */}
+        {/* RIGHT PANEL: Presets, Lightweight Browser AI, ASCII Options, Sliders */}
         <aside className="studio-scroll flex flex-col border-t border-white/[0.08] bg-[#11141A] lg:overflow-y-auto lg:border-l lg:border-t-0">
-          <div className="flex-1 space-y-6 p-4">
-            {/* Style Presets */}
+          <div className="flex-1 space-y-5 p-4">
+            {/* Presets (now 8 including ASCII / Binary Art) */}
             <section>
               <h2 className="text-xs font-semibold tracking-wide text-slate-300">
                 Algorithm Presets
@@ -766,11 +1060,150 @@ export function WorkspacePage({
               </p>
             </section>
 
-            {/* Local Engine Quality & Output */}
-            <section className="space-y-3 border-t border-white/[0.08] pt-5">
-              <h2 className="text-xs font-semibold tracking-wide text-slate-300">
-                Engine & Output
-              </h2>
+            {/* Lightweight Browser AI Portrait Controls */}
+            <section className="space-y-3 border-t border-white/[0.08] pt-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold tracking-wide text-slate-300">
+                  Local Portrait AI (CPU)
+                </h2>
+                <span className="text-[11px] text-slate-400">
+                  {visionStatus === "loading"
+                    ? "Loading..."
+                    : visionStatus === "mediapipe"
+                      ? "MediaPipe CPU"
+                      : visionStatus === "heuristic"
+                        ? "Local Heuristic"
+                        : "Off"}
+                </span>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-white/[0.08] bg-[#0C0E12] p-2.5 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={params.isolateBackground}
+                  onChange={(e) =>
+                    onParamsChange({ ...params, isolateBackground: e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 accent-[#2563EB]"
+                />
+                <span>
+                  <strong className="font-medium text-white">عزل الخلفية تلقائياً</strong>
+                  <span className="block text-[11px] text-slate-400">
+                    Selfie Segmentation · fades strokes in background
+                    {personSource ? ` (${personSource})` : ""}
+                  </span>
+                </span>
+              </label>
+
+              {params.isolateBackground && (
+                <SliderRow
+                  id="slider-bg-opacity"
+                  label="Background density"
+                  value={params.backgroundOpacity}
+                  min={0}
+                  max={0.55}
+                  step={0.02}
+                  display={`${Math.round(params.backgroundOpacity * 100)}%`}
+                  onChange={(v) => onParamsChange({ ...params, backgroundOpacity: v })}
+                />
+              )}
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-white/[0.08] bg-[#0C0E12] p-2.5 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={params.boostFaceFeatures}
+                  onChange={(e) =>
+                    onParamsChange({ ...params, boostFaceFeatures: e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 accent-[#2563EB]"
+                />
+                <span>
+                  <strong className="font-medium text-white">تعزيز ملامح الوجه</strong>
+                  <span className="block text-[11px] text-slate-400">
+                    FaceMesh boost around eyes, nose & lips
+                    {faceSource ? ` (${faceSource})` : ""}
+                  </span>
+                </span>
+              </label>
+
+              {visionNotice && (
+                <p className="text-[11px] leading-snug text-amber-300/90">{visionNotice}</p>
+              )}
+            </section>
+
+            {/* Dedicated ASCII / Binary Controls */}
+            {params.presetId === "ascii-binary" && (
+              <section className="space-y-3 border-t border-white/[0.08] pt-4">
+                <h2 className="text-xs font-semibold tracking-wide text-slate-300">
+                  ASCII / Binary Settings
+                </h2>
+
+                <div className="flex items-center gap-1 rounded-md bg-[#0C0E12] p-1">
+                  {(
+                    [
+                      { id: "binary", label: "Binary (0 / 1)" },
+                      { id: "ascii", label: "ASCII Ramp" },
+                    ] as Array<{ id: AsciiSubMode; label: string }>
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => onParamsChange({ ...params, asciiMode: mode.id })}
+                      className={`flex-1 rounded px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                        params.asciiMode === mode.id
+                          ? "bg-[#2563EB] text-white"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+
+                <SliderRow
+                  id="slider-grid-size"
+                  label="Grid cell size"
+                  value={params.asciiGridSize}
+                  min={6}
+                  max={24}
+                  step={1}
+                  display={`${params.asciiGridSize}px`}
+                  onChange={(v) => onParamsChange({ ...params, asciiGridSize: v })}
+                />
+
+                <SliderRow
+                  id="slider-ascii-contrast"
+                  label="Glyph contrast"
+                  value={params.asciiContrast}
+                  min={0.6}
+                  max={2.4}
+                  step={0.05}
+                  display={`${params.asciiContrast.toFixed(2)}×`}
+                  onChange={(v) => onParamsChange({ ...params, asciiContrast: v })}
+                />
+
+                {params.asciiMode === "ascii" && (
+                  <div>
+                    <label htmlFor="ascii-ramp" className="block text-[11px] text-slate-400">
+                      Character ramp (dark → light)
+                    </label>
+                    <input
+                      id="ascii-ramp"
+                      type="text"
+                      maxLength={24}
+                      value={params.asciiChars}
+                      onChange={(e) => onParamsChange({ ...params, asciiChars: e.target.value })}
+                      placeholder={DEFAULT_ASCII_RAMP}
+                      className="mt-1 w-full rounded-md border border-white/[0.12] bg-[#0C0E12] px-2.5 py-1.5 font-mono text-xs text-white"
+                    />
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Engine Quality & Output */}
+            <section className="space-y-3 border-t border-white/[0.08] pt-4">
+              <h2 className="text-xs font-semibold tracking-wide text-slate-300">Engine & Output</h2>
 
               <div>
                 <label htmlFor="engine-mode" className="block text-[11px] text-slate-400">
@@ -795,7 +1228,7 @@ export function WorkspacePage({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="studio-res" className="block text-[11px] text-slate-400">
-                    Output resolution
+                    Export resolution
                   </label>
                   <select
                     id="studio-res"
@@ -840,7 +1273,7 @@ export function WorkspacePage({
             </section>
 
             {/* Color Mode */}
-            <section className="space-y-2.5 border-t border-white/[0.08] pt-5">
+            <section className="space-y-2 border-t border-white/[0.08] pt-4">
               <h2 className="text-xs font-semibold tracking-wide text-slate-300">Color Mode</h2>
               <div className="grid grid-cols-1 gap-1.5">
                 {COLOR_MODES.map((mode) => {
@@ -875,7 +1308,7 @@ export function WorkspacePage({
             </section>
 
             {/* Mathematical Parameters */}
-            <section className="space-y-4 border-t border-white/[0.08] pt-5">
+            <section className="space-y-4 border-t border-white/[0.08] pt-4">
               <h2 className="text-xs font-semibold tracking-wide text-slate-300">
                 Processing Parameters
               </h2>
@@ -893,7 +1326,7 @@ export function WorkspacePage({
 
               <SliderRow
                 id="slider-detail"
-                label="Detail Level (Gaussian Radius)"
+                label="Detail Level"
                 value={params.detailLevel}
                 min={1}
                 max={100}
@@ -915,7 +1348,7 @@ export function WorkspacePage({
 
               <SliderRow
                 id="slider-structure"
-                label="Structural Preservation (Tensor)"
+                label="Structural Preservation"
                 value={params.structuralPreservation}
                 min={1}
                 max={100}
@@ -957,19 +1390,19 @@ export function WorkspacePage({
           <div className="border-t border-white/[0.08] bg-[#0E1117] p-4">
             <button
               type="button"
-              disabled={isGenerating || !sourceDataUrl}
+              disabled={busy || !sourceDataUrl}
               onClick={() => void handleGenerate()}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#3B82F6] cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {isGenerating ? (
+              {busy ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Processing Locally...
+                  {isExporting ? "Exporting..." : "Processing Preview..."}
                 </>
               ) : (
                 <>
                   <ScanLine className="h-4 w-4" />
-                  Generate Artwork
+                  Generate Preview
                 </>
               )}
             </button>

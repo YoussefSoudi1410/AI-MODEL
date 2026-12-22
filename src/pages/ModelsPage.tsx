@@ -47,29 +47,29 @@ function detectClientHardware(): ClientHardwareInfo {
 
 const IMAGE_PROCESSING_STAGES = [
   {
-    stage: "01. Luminance & Contrast",
-    concept: "CIE-601 RGB → Y + Percentile Histogram Stretch",
-    role: "Extracts perceptual brightness and normalizes low-contrast shadows/highlights before analysis.",
+    stage: "01. Pre-processing",
+    concept: "Bilateral Filter + CLAHE Adaptive Histogram Equalization",
+    role: "Suppresses skin noise while sharpening eyes, nose, lips, and fine portrait tonal structure.",
   },
   {
-    stage: "02. Noise Suppression",
-    concept: "Separable 1D Gaussian Kernel Convolution",
-    role: "Smooths high-frequency sensor grain at a controllable radius driven by Detail Level.",
+    stage: "02. Gradient & Depth Map",
+    concept: "Sobel Derivatives · Non-Max Suppression · Inverted Depth Relief",
+    role: "Generates clean contour edges, high-contrast tonal maps, or pseudo-depth shading maps.",
   },
   {
-    stage: "03. Gradient Extraction",
-    concept: "Sobel 3×3 Derivatives + Non-Maximum Suppression",
-    role: "Locates directional edges, magnitude energy, and crisp thin Canny-style contours.",
-  },
-  {
-    stage: "04. Orientation Tensor",
+    stage: "03. Orientation Tensor",
     concept: "Smoothed Structure Tensor (Jxx, Jxy, Jyy) Eigenvectors",
-    role: "Generates coherent Edge Tangent Flow (ETF) vectors so curves wrap smoothly along forms without sign cancellation.",
+    role: "Builds coherent Edge Tangent Flow (ETF) vectors so curves wrap smoothly along forms without sign cancellation.",
   },
   {
-    stage: "05. Algorithmic Synthesis",
-    concept: "RK2 Advection · Bowyer-Watson Delaunay · Importance Stippling · Curl Noise",
-    role: "Reconstructs the subject using seeded mathematical geometry with reproducible outputs.",
+    stage: "04. Optional Browser AI",
+    concept: "MediaPipe Selfie Segmentation + FaceLandmarker (CPU delegate)",
+    role: "Lazy-loaded locally to isolate the person from background and boost detail around eyes, nose, and mouth.",
+  },
+  {
+    stage: "05. Algorithmic & Vector Output",
+    concept: "Web Worker (OffscreenCanvas) · 8 Styles incl. ASCII/Binary · SVG",
+    role: "Keeps UI at 60fps with ≤1024px previews and full-resolution PNG/JPEG/SVG exports on demand.",
   },
 ];
 
