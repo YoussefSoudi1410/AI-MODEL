@@ -1,0 +1,6 @@
+{
+  "name": "Generative Art Studio",
+  "description": "AI-powered image-to-image studio that transforms photographs into algorithmic line art, mathematical curves, particle structures, and procedural digital drawings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

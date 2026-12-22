@@ -1,0 +1,263 @@
+import type { ColorModeId, EngineModeSpec, GenerationParams, StudioPreset } from "../types/studio.ts";
+
+export const SHOWCASE_IMAGES = {
+  heroPortrait: "/src/assets/images/hero_generative_portrait_1797972782008.jpg",
+  organicFlow: "/src/assets/images/preset_organic_flow_1797972782803.jpg",
+  geometricArch: "/src/assets/images/preset_geometric_arch_1797972782992.jpg",
+  particleFauna: "/src/assets/images/preset_particle_fauna_1797972780917.jpg",
+  sampleFlower: "/src/assets/images/sample_source_flower_1797972780747.jpg",
+} as const;
+
+export const ENGINE_MODES: EngineModeSpec[] = [
+  {
+    id: "standard-local",
+    name: "Standard Local",
+    tierLabel: "Fast Iteration",
+    summary:
+      "Balanced Gaussian smoothing, structure-tensor pass, and rapid curve/particle integration for tuning presets interactively.",
+    strokeMultiplier: 1.0,
+    tensorPasses: 1,
+    recommendedFor: "Quick visual exploration & laptops",
+  },
+  {
+    id: "precision-local",
+    name: "Precision Tensor",
+    tierLabel: "Refined Contours",
+    summary:
+      "Multi-pass edge-tangent smoothing with higher streamline/particle sampling density and crisp sub-pixel contour ink locking.",
+    strokeMultiplier: 1.45,
+    tensorPasses: 2,
+    recommendedFor: "Portraits, botanicals & detailed studies",
+  },
+  {
+    id: "archival-local",
+    name: "Archival Plotter",
+    tierLabel: "Ultra Fine",
+    summary:
+      "Maximum curve fidelity, refined multi-pass orientation tensors, and dense fine-line plotting built for 2K and 4K static prints.",
+    strokeMultiplier: 1.9,
+    tensorPasses: 3,
+    recommendedFor: "Final high-resolution gallery exports",
+  },
+];
+
+export const COLOR_MODES: Array<{
+  id: ColorModeId;
+  label: string;
+  swatches: [string, string, string];
+  background: string;
+  inkPrimary: string;
+  inkSecondary: string;
+  inkAccent: string;
+  isDarkCanvas: boolean;
+  description: string;
+}> = [
+  {
+    id: "charcoal-ivory",
+    label: "Charcoal & Ivory",
+    swatches: ["#111317", "#64748B", "#F4F4F0"],
+    background: "#101216",
+    inkPrimary: "#F4F4F0",
+    inkSecondary: "#8FA1B8",
+    inkAccent: "#DCE6F2",
+    isDarkCanvas: true,
+    description: "Warm ivory plotting lines on deep matte charcoal paper.",
+  },
+  {
+    id: "monochrome-ink",
+    label: "Monochrome Ink",
+    swatches: ["#F5F5F2", "#52525B", "#0E0F12"],
+    background: "#F4F3EF",
+    inkPrimary: "#111317",
+    inkSecondary: "#4B525E",
+    inkAccent: "#0A0B0E",
+    isDarkCanvas: false,
+    description: "Obsidian archival ink plotted onto alabaster museum stock.",
+  },
+  {
+    id: "cobalt-accent",
+    label: "Cobalt Accent",
+    swatches: ["#F4F5F7", "#181C24", "#2563EB"],
+    background: "#F4F5F7",
+    inkPrimary: "#1A1F29",
+    inkSecondary: "#5A6577",
+    inkAccent: "#2563EB",
+    isDarkCanvas: false,
+    description: "Crisp drafting charcoal paired with measured cobalt contour vectors.",
+  },
+  {
+    id: "warm-sepia",
+    label: "Warm Sepia",
+    swatches: ["#F3EEE5", "#6B5642", "#261E18"],
+    background: "#F2ECE1",
+    inkPrimary: "#2B2118",
+    inkSecondary: "#6E5844",
+    inkAccent: "#8B5E3C",
+    isDarkCanvas: false,
+    description: "Fine iron-gall and umber inks over lightly textured rag paper.",
+  },
+  {
+    id: "full-spectral",
+    label: "Full Spectral",
+    swatches: ["#141720", "#4A7298", "#C88A5A"],
+    background: "#11141B",
+    inkPrimary: "#EAEFF5",
+    inkSecondary: "#7A8FA6",
+    inkAccent: "#60A5FA",
+    isDarkCanvas: true,
+    description: "True colors sampled directly from your photograph on dark matte slate.",
+  },
+];
+
+export const STUDIO_PRESETS: StudioPreset[] = [
+  {
+    id: "organic-flow",
+    name: "Organic Flow",
+    shortLabel: "ETF Streamlines",
+    algorithmName: "Structure-Tensor Edge Tangent Flow + RK2 Splines",
+    description:
+      "Computes a smoothed edge-tangent vector field from the image gradient tensor and advects thousands of continuous Bézier streamlines along contours.",
+    bestFor: "Portraits, petals, water, draped fabric",
+    defaults: {
+      strength: 0.85,
+      detailLevel: 76,
+      lineDensity: 72,
+      structuralPreservation: 78,
+      colorMode: "charcoal-ivory",
+    },
+    sampleImage: SHOWCASE_IMAGES.organicFlow,
+  },
+  {
+    id: "mathematical-curves",
+    name: "Mathematical Curves",
+    shortLabel: "Harmonic Bézier",
+    algorithmName: "Gradient-Warped Harmonic Contours + Ruled Envelopes",
+    description:
+      "Wraps parametric harmonic curves and concentric Bézier trajectories around luminance peaks and edge tangents with controlled phase modulation.",
+    bestFor: "Vehicles, industrial products, portraits",
+    defaults: {
+      strength: 0.88,
+      detailLevel: 80,
+      lineDensity: 70,
+      structuralPreservation: 82,
+      colorMode: "charcoal-ivory",
+    },
+    sampleImage: SHOWCASE_IMAGES.heroPortrait,
+  },
+  {
+    id: "generative-line-art",
+    name: "Generative Line Art",
+    shortLabel: "Plotter Engraving",
+    algorithmName: "Luminance-Modulated Scan Ribbons + Cross-Hatching",
+    description:
+      "Converts pixel tone into variable-amplitude pen-plotter scan waves paired with diagonal contour cross-hatching and crisp Canny edges.",
+    bestFor: "Portraits, statues, landscapes, objects",
+    defaults: {
+      strength: 0.82,
+      detailLevel: 78,
+      lineDensity: 84,
+      structuralPreservation: 86,
+      colorMode: "monochrome-ink",
+    },
+  },
+  {
+    id: "particle-structures",
+    name: "Particle Structures",
+    shortLabel: "Weighted Stipple",
+    algorithmName: "Luminance Importance Stippling + Micro-Orbit Arcs",
+    description:
+      "Distributes thousands of tonal micro-particles via importance sampling with local separation and delicate connecting tangent arcs.",
+    bestFor: "Animals, silhouettes, faces, clouds",
+    defaults: {
+      strength: 0.9,
+      detailLevel: 74,
+      lineDensity: 78,
+      structuralPreservation: 74,
+      colorMode: "charcoal-ivory",
+    },
+    sampleImage: SHOWCASE_IMAGES.particleFauna,
+  },
+  {
+    id: "geometric-art",
+    name: "Geometric Art",
+    shortLabel: "Delaunay Mesh",
+    algorithmName: "Gradient-Weighted Bowyer-Watson Delaunay Triangulation",
+    description:
+      "Samples dense vertices along edges and corners, computes exact Delaunay triangles, and plots architectural wireframes with selective accent planes.",
+    bestFor: "Architecture, cars, interiors, rigid forms",
+    defaults: {
+      strength: 0.82,
+      detailLevel: 86,
+      lineDensity: 66,
+      structuralPreservation: 88,
+      colorMode: "cobalt-accent",
+    },
+    sampleImage: SHOWCASE_IMAGES.geometricArch,
+  },
+  {
+    id: "botanical-generative",
+    name: "Botanical Generative Art",
+    shortLabel: "Phyllotaxis Veins",
+    algorithmName: "Golden-Angle Spiral Seeding + Recursive Tangent Veins",
+    description:
+      "Combines Fibonacci golden-angle sampling (137.5°) with branching gradient-guided vein splines and fine stippled botanical buds.",
+    bestFor: "Flowers, foliage, macro organic studies",
+    defaults: {
+      strength: 0.84,
+      detailLevel: 80,
+      lineDensity: 70,
+      structuralPreservation: 80,
+      colorMode: "warm-sepia",
+    },
+  },
+  {
+    id: "abstract-procedural",
+    name: "Abstract Procedural Art",
+    shortLabel: "Curl Noise",
+    algorithmName: "Divergence-Free 2D Curl Noise + Edge-Guided Ribbons",
+    description:
+      "Blends a seeded multi-octave curl-noise vector field with your photo's structural tangents for sweeping interference ribbons and rhythmic abstraction.",
+    bestFor: "Editorial posters, landscapes, moody scenes",
+    defaults: {
+      strength: 0.92,
+      detailLevel: 68,
+      lineDensity: 66,
+      structuralPreservation: 58,
+      colorMode: "full-spectral",
+    },
+  },
+];
+
+export function getPresetById(id: StudioPreset["id"]): StudioPreset {
+  return STUDIO_PRESETS.find((preset) => preset.id === id) ?? STUDIO_PRESETS[0];
+}
+
+export function getColorModeById(id: ColorModeId) {
+  return COLOR_MODES.find((c) => c.id === id) ?? COLOR_MODES[0];
+}
+
+export function getEngineModeById(id: EngineModeSpec["id"]): EngineModeSpec {
+  return ENGINE_MODES.find((m) => m.id === id) ?? ENGINE_MODES[0];
+}
+
+export function createDefaultParams(): GenerationParams {
+  const initial = STUDIO_PRESETS[0];
+  return {
+    engineMode: "precision-local",
+    presetId: initial.id,
+    strength: initial.defaults.strength,
+    detailLevel: initial.defaults.detailLevel,
+    lineDensity: initial.defaults.lineDensity,
+    structuralPreservation: initial.defaults.structuralPreservation,
+    colorMode: initial.defaults.colorMode,
+    outputResolution: "1K",
+    aspectRatio: "auto",
+    seed: 42108,
+    useEdgeConditioning: true,
+    customNote: "",
+  };
+}
+
+export function generateRandomSeed(): number {
+  return Math.floor(Math.random() * 999999) + 1;
+}
