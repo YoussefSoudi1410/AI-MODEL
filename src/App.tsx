@@ -23,6 +23,7 @@ import { WorkspacePage } from "./pages/WorkspacePage.tsx";
 import { ModelsPage } from "./pages/ModelsPage.tsx";
 import { TrainingPage } from "./pages/TrainingPage.tsx";
 import { SettingsPage } from "./pages/SettingsPage.tsx";
+import { OfflineIndicator } from "./components/OfflineIndicator.tsx";
 
 export default function App() {
   const [activePage, setActivePage] = useState<StudioPage>("home");
@@ -280,6 +281,7 @@ export default function App() {
           onClearAllProjects={handleClearAllProjects}
         />
       )}
+      <OfflineIndicator />
     </div>
   );
 }

@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { Trash2 } from "lucide-react";
+import { Monitor, Trash2 } from "lucide-react";
 import type { EngineModeId, OutputResolution, StudioSettings } from "../types/studio.ts";
 import { ENGINE_MODES } from "../lib/presets.ts";
 import { ConfirmModal } from "../components/ConfirmModal.tsx";
+import { PWAInstallButton } from "../components/PWAInstallButton.tsx";
 
 interface SettingsPageProps {
   settings: StudioSettings;
@@ -157,6 +158,37 @@ export function SettingsPage({
                 </span>
               </div>
             </div>
+          </div>
+        </section>
+
+        {/* Windows Desktop App */}
+        <section className="rounded-xl border border-white/[0.08] bg-[#13161C] p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-[#0C0E12] text-[#60A5FA]">
+                <Monitor className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="font-display text-lg font-semibold text-white">
+                  Windows Desktop App
+                </h2>
+                <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-400">
+                  Install as a standalone Windows desktop app (offline ready, Start Menu icon) or
+                  package a native <code className="font-mono text-slate-200">.exe</code> installer
+                  with the included Electron setup.
+                </p>
+              </div>
+            </div>
+            <PWAInstallButton variant="panel" />
+          </div>
+
+          <div className="mt-5 rounded-lg border border-white/[0.06] bg-[#0C0E12] p-4 font-mono text-[11px] leading-relaxed text-slate-300">
+            <p className="mb-1.5 font-sans text-xs font-medium text-slate-400">
+              Build native Windows installer (.exe + Portable):
+            </p>
+            <p>npm install</p>
+            <p>npm install -D electron electron-builder</p>
+            <p className="text-[#60A5FA]">npm run desktop:build:win</p>
           </div>
         </section>
 

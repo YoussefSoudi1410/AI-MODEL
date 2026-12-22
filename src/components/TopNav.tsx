@@ -1,4 +1,5 @@
 import type { StudioPage } from "../types/studio.ts";
+import { PWAInstallButton } from "./PWAInstallButton.tsx";
 
 interface TopNavProps {
   activePage: StudioPage;
@@ -52,8 +53,9 @@ export function TopNav({ activePage, onNavigate, onNewProject }: TopNavProps) {
           })}
         </nav>
 
-        {/* Zone 3: Single primary action */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Optional install button + single primary action */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <PWAInstallButton variant="nav" />
           <button
             type="button"
             onClick={onNewProject}
