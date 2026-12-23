@@ -24,6 +24,8 @@ public partial class PygameRunnerView : UserControl
     private string? _currentScriptPath;
     private bool _isDraggingSeek;
     private bool _isUiReady;
+    private int _lastLogCount;
+    private string _lastLogTail = string.Empty;
 
     public event Action<string>? StatusChanged;
     public event Func<Task>? HistorySaved;
@@ -230,6 +232,8 @@ public partial class PygameRunnerView : UserControl
         ProgressLabel.Text = "Starting headless Pygame runner...";
         TimingLabel.Text = "Elapsed: 0.0s  ·  ETA: —";
         ConsoleLogList.ItemsSource = null;
+        _lastLogCount = 0;
+        _lastLogTail = string.Empty;
 
         try
         {
@@ -301,7 +305,7 @@ public partial class PygameRunnerView : UserControl
     private void ApplyStatusToUi(PygameJobStatus st)
     {
         RenderProgressBar.Value = Math.Clamp(st.ProgressPct, 0, 100);
-        ProgressLabel.Text = st.Status == "encoding_gif"
+        ProgressLabel.Text = st.Status is "encoding_gif" or "finalizing"
             ? st.Message
             : $"{st.Message}  ({st.ProgressPct:0.0}%)";
 
@@ -311,8 +315,14 @@ public partial class PygameRunnerView : UserControl
             PreviewMetaLabel.Text = $"{st.Width}×{st.Height} @ {st.Fps}fps · {st.Encoder}";
         }
 
-        ConsoleLogList.ItemsSource = st.Logs;
-        ConsoleScroller.ScrollToBottom();
+        string tail = st.Logs.Count > 0 ? st.Logs[^1].Text : string.Empty;
+        if (st.Logs.Count != _lastLogCount || !string.Equals(tail, _lastLogTail, StringComparison.Ordinal))
+        {
+            _lastLogCount = st.Logs.Count;
+            _lastLogTail = tail;
+            ConsoleLogList.ItemsSource = st.Logs;
+            ConsoleScroller.ScrollToBottom();
+        }
     }
 
     private async void Cancel_Click(object sender, RoutedEventArgs e)

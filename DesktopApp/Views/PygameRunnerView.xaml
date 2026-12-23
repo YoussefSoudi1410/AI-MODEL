@@ -37,15 +37,15 @@
             </Border>
 
             <!-- Monospace Code Editor with Line Number Gutter -->
-            <Border Grid.Row="1" Background="#0A0D12" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,1">
-                <Grid>
+            <Border Grid.Row="1" Background="#0A0D12" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,1" ClipToBounds="True">
+                <Grid ClipToBounds="True">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="42"/>
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
 
                     <!-- Line Numbers -->
-                    <Border Grid.Column="0" Background="#0E1219" BorderBrush="#1E2430" BorderThickness="0,0,1,0">
+                    <Border Grid.Column="0" Background="#0E1219" BorderBrush="#1E2430" BorderThickness="0,0,1,0" ClipToBounds="True">
                         <TextBlock x:Name="LineNumbersText"
                                    Text="1"
                                    FontFamily="Consolas"

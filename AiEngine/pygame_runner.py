@@ -182,12 +182,16 @@ def _build_shim_script(
     cfg_json = json.dumps(cfg)
 
     return f'''# Auto-generated headless deterministic shim for Generative Art Studio
+import atexit
+import concurrent.futures
 import json
 import os
+import queue
 import runpy
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 os.environ["SDL_VIDEODRIVER"] = "dummy"
@@ -196,10 +200,13 @@ os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 
 CFG = json.loads({cfg_json!r})
 PROGRESS_PREFIX = {PROGRESS_PREFIX!r}
+_EMIT_LOCK = threading.Lock()
+_CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 def emit(payload):
-    sys.stdout.write(PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False) + "\\n")
-    sys.stdout.flush()
+    with _EMIT_LOCK:
+        sys.stdout.write(PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False) + "\\n")
+        sys.stdout.flush()
 
 try:
     import pygame
@@ -231,30 +238,90 @@ DETERMINISTIC = bool(CFG["deterministic"])
 FORCE_W = int(CFG["target_width"])
 FORCE_H = int(CFG["target_height"])
 
-# Real baseline timestamps for wall-clock ETA reporting
-_wall_start = time.perf_counter()
+# Preserve real OS clocks before any virtual-time monkey-patching
 _orig_perf_counter = time.perf_counter
 _orig_time = time.time
 _orig_monotonic = time.monotonic
-
+_orig_get_ticks = pygame.time.get_ticks
+_wall_start = _orig_perf_counter()
 _virtual_base_epoch = _orig_time()
+_clocks_patched = False
+
+def _patch_clocks():
+    global _clocks_patched
+    if DETERMINISTIC and not _clocks_patched:
+        time.perf_counter = lambda: _state["virtual_sec"]
+        time.monotonic = lambda: _state["virtual_sec"]
+        time.time = lambda: _virtual_base_epoch + _state["virtual_sec"]
+        pygame.time.get_ticks = lambda: int(_state["virtual_sec"] * 1000.0)
+        _clocks_patched = True
+
+def _restore_clocks():
+    global _clocks_patched
+    if _clocks_patched:
+        time.perf_counter = _orig_perf_counter
+        time.monotonic = _orig_monotonic
+        time.time = _orig_time
+        pygame.time.get_ticks = _orig_get_ticks
+        _clocks_patched = False
+
+_work_dir = os.path.dirname(os.path.abspath(CFG["user_script"]))
+_ffmpeg_err_path = os.path.join(_work_dir, "ffmpeg_stderr.log")
+
 _state = {{
     "virtual_sec": 0.0,
     "frame_idx": 0,
     "quit_injected": False,
     "done": False,
-    "encoder": None,
+    "finalized": False,
+    "outputs_ready": False,
+    "enc_failed": False,
+    "done_emitted": False,
     "enc_kind": "",
     "out_w": 0,
     "out_h": 0,
-    "gif_frames": [],
     "cv_writer": None,
     "imageio_writer": None,
     "ffmpeg_proc": None,
+    "ffmpeg_err_file": None,
 }}
 
 class _RenderFinished(SystemExit):
     pass
+
+def _kill_ffmpeg_if_running():
+    proc = _state.get("ffmpeg_proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    err_file = _state.get("ffmpeg_err_file")
+    if err_file is not None:
+        try:
+            err_file.close()
+        except Exception:
+            pass
+        _state["ffmpeg_err_file"] = None
+
+atexit.register(_kill_ffmpeg_if_running)
+
+def _read_ffmpeg_stderr():
+    err_file = _state.get("ffmpeg_err_file")
+    if err_file is not None:
+        try:
+            err_file.flush()
+            err_file.close()
+        except Exception:
+            pass
+        _state["ffmpeg_err_file"] = None
+    try:
+        if os.path.exists(_ffmpeg_err_path):
+            with open(_ffmpeg_err_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read().strip()
+    except Exception:
+        pass
+    return ""
 
 # Ensure even dimensions for libx264 yuv420p
 def _even(n):
@@ -284,16 +351,21 @@ def _open_encoder(w, h):
             mp4_path,
         ]
         try:
+            # Write ffmpeg stderr to a file instead of an unread PIPE so Windows cannot deadlock
+            err_file = open(_ffmpeg_err_path, "w", encoding="utf-8", errors="replace")
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=err_file,
+                creationflags=_CREATION_FLAGS,
             )
             _state["ffmpeg_proc"] = proc
+            _state["ffmpeg_err_file"] = err_file
             _state["enc_kind"] = "ffmpeg-libx264"
             return
         except Exception as exc:
+            _kill_ffmpeg_if_running()
             sys.stderr.write(f"WARN: FFmpeg pipe failed ({{exc}}), trying OpenCV/imageio fallback...\\n")
 
     # Fallback 1: imageio
@@ -326,8 +398,17 @@ def _open_encoder(w, h):
 def _write_frame_bytes(raw_rgb, w, h):
     if _state["enc_kind"] == "ffmpeg-libx264":
         proc = _state["ffmpeg_proc"]
-        if proc and proc.stdin:
+        if proc is None or proc.stdin is None:
+            raise RuntimeError("FFmpeg encoder process is not running.")
+        try:
             proc.stdin.write(raw_rgb)
+        except (BrokenPipeError, OSError) as exc:
+            _close_encoder()
+            err_txt = _read_ffmpeg_stderr()
+            raise RuntimeError(
+                f"FFmpeg closed unexpectedly while writing frame {{_state['frame_idx'] + 1}}: "
+                f"{{err_txt or exc}}"
+            ) from exc
     elif _state["enc_kind"] == "imageio":
         import numpy as np
         arr = np.frombuffer(raw_rgb, dtype=np.uint8).reshape((h, w, 3))
@@ -339,42 +420,60 @@ def _write_frame_bytes(raw_rgb, w, h):
         _state["cv_writer"].write(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
 
 def _close_encoder():
+    ok = True
     if _state["ffmpeg_proc"] is not None:
         proc = _state["ffmpeg_proc"]
         try:
             if proc.stdin:
+                proc.stdin.flush()
                 proc.stdin.close()
         except Exception:
             pass
-        stderr_data = b""
         try:
-            stderr_data = proc.stderr.read() if proc.stderr else b""
             proc.wait(timeout=60)
         except Exception:
-            proc.kill()
-        if proc.returncode not in (0, None) and stderr_data:
-            sys.stderr.write("FFMPEG ERROR: " + stderr_data.decode("utf-8", errors="replace") + "\\n")
+            ok = False
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            sys.stderr.write("ERROR: FFmpeg timed out while finalizing MP4.\\n")
+        stderr_text = _read_ffmpeg_stderr()
+        if proc.returncode not in (0, None):
+            ok = False
+            if stderr_text:
+                sys.stderr.write("FFMPEG ERROR: " + stderr_text + "\\n")
+            else:
+                sys.stderr.write(f"FFMPEG ERROR: Encoder exited with code {{proc.returncode}}.\\n")
+        sys.stderr.flush()
         _state["ffmpeg_proc"] = None
 
     if _state["imageio_writer"] is not None:
         try:
             _state["imageio_writer"].close()
-        except Exception:
-            pass
+        except Exception as exc:
+            ok = False
+            sys.stderr.write(f"ERROR: imageio finalize failed: {{exc}}\\n")
         _state["imageio_writer"] = None
 
     if _state["cv_writer"] is not None:
         try:
             _state["cv_writer"].release()
-        except Exception:
-            pass
+        except Exception as exc:
+            ok = False
+            sys.stderr.write(f"ERROR: OpenCV finalize failed: {{exc}}\\n")
         _state["cv_writer"] = None
+
+    if not ok:
+        _state["enc_failed"] = True
+    return ok
 
 def _export_gif_from_mp4():
     mp4_path = CFG["out_mp4"]
     gif_path = CFG["out_gif"]
     if not os.path.exists(mp4_path):
-        return
+        return False
     gw = max(120, int(CFG["gif_scale_width"]))
     gfps = max(6, min(TARGET_FPS, int(CFG["gif_fps"])))
 
@@ -386,22 +485,33 @@ def _export_gif_from_mp4():
                 [ffmpeg_exe, "-y", "-loglevel", "error", "-i", mp4_path,
                  "-vf", f"{{vf_base}},palettegen=max_colors=192:stats_mode=diff", palette_path],
                 check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
+                creationflags=_CREATION_FLAGS,
             )
             subprocess.run(
                 [ffmpeg_exe, "-y", "-loglevel", "error", "-i", mp4_path, "-i", palette_path,
                  "-lavfi", f"{{vf_base}}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle",
                  "-loop", "0", gif_path],
                 check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=180,
+                creationflags=_CREATION_FLAGS,
             )
             try:
                 os.remove(palette_path)
             except Exception:
                 pass
-            return
+            return os.path.exists(gif_path)
         except Exception as exc:
-            sys.stderr.write(f"WARN: FFmpeg GIF palette export failed ({{exc}}), trying Pillow fallback...\\n")
+            detail = getattr(exc, "stderr", "") or str(exc)
+            sys.stderr.write(f"WARN: FFmpeg GIF palette export failed ({{detail}}), trying Pillow fallback...\\n")
 
     # Pillow fallback if ffmpeg GIF failed
     try:
@@ -433,8 +543,81 @@ def _export_gif_from_mp4():
                 loop=0,
                 optimize=True,
             )
+            return os.path.exists(gif_path)
     except Exception as exc:
         sys.stderr.write(f"ERROR: GIF export failed: {{exc}}\\n")
+    return False
+
+def _finalize_outputs(emit_done_if_ok=True):
+    if _state["finalized"]:
+        return not _state["enc_failed"]
+    _state["finalized"] = True
+    _state["done"] = True
+    _restore_clocks()
+
+    has_frames = _state["frame_idx"] > 0
+    if has_frames:
+        emit({{"event": "stage", "status": "finalizing", "message": "Finalizing MP4 video..."}})
+
+    ok = _close_encoder()
+    if not ok:
+        return False
+
+    if not has_frames:
+        return True
+
+    if WANT_GIF:
+        emit({{"event": "stage", "status": "encoding_gif", "message": "Encoding high-quality GIF palette..."}})
+        gif_ok = _export_gif_from_mp4()
+        if not gif_ok and not WANT_MP4:
+            sys.stderr.write("ERROR: GIF export produced no output file.\\n")
+            _state["enc_failed"] = True
+            return False
+
+    if not WANT_MP4 and WANT_GIF:
+        try:
+            if os.path.exists(CFG["out_mp4"]):
+                os.remove(CFG["out_mp4"])
+        except Exception:
+            pass
+
+    has_mp4 = os.path.exists(CFG["out_mp4"])
+    has_gif = os.path.exists(CFG["out_gif"])
+    _state["outputs_ready"] = bool(has_mp4 or has_gif)
+
+    if emit_done_if_ok and _state["outputs_ready"] and not _state["done_emitted"]:
+        _state["done_emitted"] = True
+        emit({{
+            "event": "done",
+            "frame": _state["frame_idx"],
+            "total_frames": TOTAL_FRAMES,
+            "width": _state["out_w"],
+            "height": _state["out_h"],
+            "encoder": _state["enc_kind"],
+            "elapsed_sec": round(max(0.01, _orig_perf_counter() - _wall_start), 2),
+            "has_mp4": has_mp4,
+            "has_gif": has_gif,
+        }})
+    return _state["outputs_ready"]
+
+def _start_exit_watchdog(timeout_sec=4.0):
+    def _watch():
+        time.sleep(timeout_sec)
+        try:
+            with _EMIT_LOCK:
+                sys.stdout.write(
+                    PROGRESS_PREFIX + json.dumps({{
+                        "event": "note",
+                        "message": "Video finalized; stopped lingering script cleanup threads.",
+                    }}, ensure_ascii=False) + "\\n"
+                )
+                sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)
+    t = threading.Thread(target=_watch, daemon=True)
+    t.start()
 
 def _surface_to_rgb_bytes(surf):
     w, h = surf.get_size()
@@ -451,7 +634,7 @@ def _surface_to_rgb_bytes(surf):
 
 def _capture_current_frame():
     if _state["done"]:
-        return
+        raise _RenderFinished(0)
     surf = pygame.display.get_surface()
     if surf is None:
         return
@@ -473,7 +656,8 @@ def _capture_current_frame():
         _state["virtual_sec"] += DT
 
     fi = _state["frame_idx"]
-    if fi == 1 or fi % max(1, TARGET_FPS // 6) == 0 or fi >= TOTAL_FRAMES:
+    # Emit frequently (and every single frame for the last 15 frames) so progress never looks stalled
+    if fi == 1 or fi % 2 == 0 or fi >= TOTAL_FRAMES - 15:
         wall_elapsed = max(0.001, _orig_perf_counter() - _wall_start)
         fps_actual = fi / wall_elapsed
         eta = max(0.0, (TOTAL_FRAMES - fi) / max(0.1, fps_actual))
@@ -490,21 +674,16 @@ def _capture_current_frame():
 
     if fi >= TOTAL_FRAMES and not _state["quit_injected"]:
         _state["quit_injected"] = True
+        # Finalize MP4/GIF immediately while all frames are safely written so a hanging
+        # user cleanup (e.g., ThreadPoolExecutor.shutdown(wait=True)) cannot stall or corrupt output.
+        ok = _finalize_outputs(emit_done_if_ok=True)
+        if not ok:
+            raise _RenderFinished(4)
         try:
             pygame.event.post(pygame.event.Event(pygame.QUIT))
         except Exception:
             pass
-    elif fi > TOTAL_FRAMES + 1:
-        # User loop ignored pygame.QUIT -> stop cleanly
-        _state["done"] = True
-        raise _RenderFinished(0)
-
-# Monkey-patch virtual deterministic clocks (no real sleep during offline render)
-if DETERMINISTIC:
-    time.perf_counter = lambda: _state["virtual_sec"]
-    time.monotonic = lambda: _state["virtual_sec"]
-    time.time = lambda: _virtual_base_epoch + _state["virtual_sec"]
-    pygame.time.get_ticks = lambda: int(_state["virtual_sec"] * 1000.0)
+        _start_exit_watchdog(4.0)
 
 # Safe Clock replacement that avoids sleeping and supports deterministic dt
 class _VirtualClock:
@@ -527,6 +706,7 @@ class _VirtualClock:
         return float(TARGET_FPS)
 
 pygame.time.Clock = _VirtualClock
+_patch_clocks()
 
 # Monkey-patch display set_mode / flip / update
 _orig_set_mode = pygame.display.set_mode
@@ -547,17 +727,25 @@ if script_dir and script_dir not in sys.path:
 exit_code = 0
 try:
     runpy.run_path(CFG["user_script"], run_name="__main__")
-except _RenderFinished:
-    exit_code = 0
+except _RenderFinished as rf:
+    exit_code = 0 if rf.code in (0, None) else int(rf.code)
 except SystemExit as se:
     exit_code = 0 if se.code in (0, None) else (se.code if isinstance(se.code, int) else 1)
 except Exception:
     import traceback
-    traceback.print_exc(file=sys.stderr)
-    exit_code = 1
+    if _state["outputs_ready"]:
+        sys.stderr.write("WARN: Script raised an error during cleanup after output was finalized:\\n")
+        traceback.print_exc(file=sys.stderr)
+        exit_code = 0
+    else:
+        traceback.print_exc(file=sys.stderr)
+        exit_code = 1
 finally:
-    _state["done"] = True
-    _close_encoder()
+    _restore_clocks()
+    if not _state["finalized"]:
+        ok = _finalize_outputs(emit_done_if_ok=(exit_code == 0 and _state["frame_idx"] > 0))
+        if not ok and exit_code == 0:
+            exit_code = 4
     try:
         pygame.quit()
     except Exception:
@@ -567,39 +755,40 @@ if exit_code == 0 and _state["frame_idx"] == 0:
     sys.stderr.write("ERROR: Script finished without calling pygame.display.flip() or update(). No frames captured.\\n")
     exit_code = 3
 
-if exit_code == 0 and WANT_GIF:
-    emit({{"event": "stage", "message": "Encoding high-quality GIF palette..."}})
-    _export_gif_from_mp4()
-
-if exit_code == 0 and not WANT_MP4 and WANT_GIF:
-    # Remove intermediate MP4 if user asked for GIF only
-    try:
-        if os.path.exists(CFG["out_mp4"]):
-            os.remove(CFG["out_mp4"])
-    except Exception:
-        pass
-
-if exit_code == 0:
-    emit({{
-        "event": "done",
-        "frame": _state["frame_idx"],
-        "total_frames": TOTAL_FRAMES,
-        "width": _state["out_w"],
-        "height": _state["out_h"],
-        "encoder": _state["enc_kind"],
-        "elapsed_sec": round(max(0.01, _orig_perf_counter() - _wall_start), 2),
-        "has_mp4": os.path.exists(CFG["out_mp4"]),
-        "has_gif": os.path.exists(CFG["out_gif"]),
-    }})
-
 sys.exit(exit_code)
 '''
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminates a subprocess and all its children (prevents orphaned ffmpeg.exe on Windows)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                timeout=5,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception:
+        pass
 
 
 @dataclass
 class PygameJob:
     job_id: str
-    status: str = "queued"  # queued | running | encoding_gif | completed | failed | cancelled
+    status: str = "queued"  # queued | running | finalizing | encoding_gif | completed | failed | cancelled
     message: str = "Queued..."
     frame: int = 0
     total_frames: int = 0
@@ -619,6 +808,9 @@ class PygameJob:
     temp_dir: Optional[Path] = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     cancelled: bool = False
+    started_wall: Optional[float] = None
+    last_progress_wall: Optional[float] = None
+    stall_logged: bool = False
 
     def add_log(self, stream: str, text: str) -> None:
         line = text.rstrip("\r\n")
@@ -634,6 +826,9 @@ class PygameJob:
             pct = (self.frame / float(self.total_frames) * 100.0) if self.total_frames > 0 else 0.0
             has_mp4 = self.mp4_path is not None and self.mp4_path.exists()
             has_gif = self.gif_path is not None and self.gif_path.exists()
+            live_elapsed = self.elapsed_sec
+            if self.status in ("running", "finalizing", "encoding_gif") and self.started_wall is not None:
+                live_elapsed = round(max(live_elapsed, time.perf_counter() - self.started_wall), 1)
             return {
                 "job_id": self.job_id,
                 "status": self.status,
@@ -645,7 +840,7 @@ class PygameJob:
                 "height": self.height,
                 "fps": self.fps,
                 "duration_sec": self.duration_sec,
-                "elapsed_sec": self.elapsed_sec,
+                "elapsed_sec": live_elapsed,
                 "eta_sec": self.eta_sec,
                 "encoder": self.encoder,
                 "output_format": self.output_format,
@@ -711,11 +906,10 @@ class PygameJobManager:
 
         with self._lock:
             self._jobs[job_id] = job
-            # Keep memory clean (drop old completed metadata past 25 jobs)
             if len(self._jobs) > 25:
                 old_keys = list(self._jobs.keys())[:-25]
                 for k in old_keys:
-                    if self._jobs[k].status not in ("running", "queued", "encoding_gif"):
+                    if self._jobs[k].status not in ("running", "queued", "finalizing", "encoding_gif"):
                         self._jobs.pop(k, None)
 
         thread = threading.Thread(
@@ -737,18 +931,11 @@ class PygameJobManager:
         with job.lock:
             job.cancelled = True
             proc = job.process
-            if job.status in ("queued", "running", "encoding_gif"):
+            if job.status in ("queued", "running", "finalizing", "encoding_gif"):
                 job.status = "cancelled"
                 job.message = "Cancelled by user."
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            except Exception:
-                pass
+        if proc is not None:
+            _kill_process_tree(proc)
         job.add_log("stderr", "Job cancelled by user.")
         return True
 
@@ -803,11 +990,15 @@ class PygameJobManager:
             if os.name == "nt":
                 creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
+            t_start = time.perf_counter()
+
             with job.lock:
                 if job.cancelled:
                     return
                 job.status = "running"
                 job.message = f"Rendering {job.total_frames} frames @ {job.fps} FPS..."
+                job.started_wall = t_start
+                job.last_progress_wall = t_start
                 job.process = subprocess.Popen(
                     [sys.executable, "-u", str(shim_script)],
                     cwd=str(temp_dir),
@@ -827,8 +1018,6 @@ class PygameJobManager:
             else:
                 job.add_log("stderr", "WARN: FFmpeg not found; falling back to imageio/OpenCV encoder.")
 
-            t_start = time.perf_counter()
-
             def read_stdout() -> None:
                 assert proc.stdout is not None
                 for raw in proc.stdout:
@@ -838,12 +1027,15 @@ class PygameJobManager:
                         except Exception:
                             continue
                         evt = data.get("event")
+                        now = time.perf_counter()
                         with job.lock:
                             if evt == "started":
                                 job.width = int(data.get("width", 0))
                                 job.height = int(data.get("height", 0))
                                 job.total_frames = int(data.get("total_frames", job.total_frames))
                                 job.encoder = str(data.get("encoder", ""))
+                                job.last_progress_wall = now
+                                job.stall_logged = False
                                 job.message = f"Capturing {job.width}×{job.height} via {job.encoder}..."
                             elif evt == "progress":
                                 job.frame = int(data.get("frame", job.frame))
@@ -853,10 +1045,14 @@ class PygameJobManager:
                                 job.width = int(data.get("width", job.width))
                                 job.height = int(data.get("height", job.height))
                                 job.encoder = str(data.get("encoder", job.encoder))
+                                job.last_progress_wall = now
+                                job.stall_logged = False
                                 job.message = f"Frame {job.frame} / {job.total_frames}"
                             elif evt == "stage":
-                                job.status = "encoding_gif"
-                                job.message = str(data.get("message", "Encoding GIF..."))
+                                job.status = str(data.get("status", "encoding_gif"))
+                                job.message = str(data.get("message", "Finalizing..."))
+                                job.last_progress_wall = now
+                                job.stall_logged = False
                             elif evt == "done":
                                 job.frame = int(data.get("frame", job.frame))
                                 job.elapsed_sec = float(data.get("elapsed_sec", job.elapsed_sec))
@@ -864,7 +1060,9 @@ class PygameJobManager:
                                 job.width = int(data.get("width", job.width))
                                 job.height = int(data.get("height", job.height))
                                 job.encoder = str(data.get("encoder", job.encoder))
-                        if evt == "stage":
+                                job.last_progress_wall = now
+                                job.stall_logged = False
+                        if evt in ("stage", "note"):
                             job.add_log("stdout", str(data.get("message", "")))
                     else:
                         job.add_log("stdout", raw)
@@ -879,21 +1077,35 @@ class PygameJobManager:
             th_out.start()
             th_err.start()
 
-            # Wait with timeout & cancellation check
+            # Wait with timeout, stall hint, and cancellation check
             while proc.poll() is None:
                 if job.cancelled:
                     break
-                if time.perf_counter() - t_start > timeout_sec:
+                now = time.perf_counter()
+                if now - t_start > timeout_sec:
                     job.add_log("stderr", f"ERROR: Render timed out after {timeout_sec}s.")
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    _kill_process_tree(proc)
                     with job.lock:
                         job.status = "failed"
                         job.error = f"Timed out after {timeout_sec} seconds."
                         job.message = job.error
                     return
+                with job.lock:
+                    should_warn_stall = (
+                        job.status == "running"
+                        and job.last_progress_wall is not None
+                        and not job.stall_logged
+                        and job.frame > 0
+                        and (now - job.last_progress_wall) > 20.0
+                    )
+                    stalled_frame = job.frame + 1
+                    if should_warn_stall:
+                        job.stall_logged = True
+                if should_warn_stall:
+                    job.add_log(
+                        "stderr",
+                        f"WAIT: No frame update for >20s while rendering frame {stalled_frame}/{job.total_frames}.",
+                    )
                 time.sleep(0.15)
 
             th_out.join(timeout=3.0)
