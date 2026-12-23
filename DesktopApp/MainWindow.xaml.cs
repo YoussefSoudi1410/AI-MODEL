@@ -157,6 +157,16 @@ public partial class MainWindow : Window
         // Initialize local SQLite History store in parallel with Python boot
         var historyInitTask = InitializeHistoryQuietlyAsync();
 
+        // Attach shared services & events to Pygame Runner and Portrait Studio views
+        PygameView.AttachServices(_engine, _history);
+        PygameView.StatusChanged += msg => Dispatcher.Invoke(() => OverlayStatusText.Text = msg);
+        PygameView.HistorySaved += RefreshHistoryAsync;
+
+        PortraitView.AttachServices(_engine, _history);
+        PortraitView.StatusChanged += msg => Dispatcher.Invoke(() => OverlayStatusText.Text = msg);
+        PortraitView.HistorySaved += RefreshHistoryAsync;
+        PortraitView.SendToArtStudioRequested += HandlePortraitSentToArtStudioAsync;
+
         UpdateStatus("Booting local Python engine on 127.0.0.1:8765...", StatusBrush("StatusWarn"));
         bool ok = await _engine.StartOrAttachAsync();
         if (ok)
@@ -167,6 +177,7 @@ public partial class MainWindow : Window
             {
                 StatusRam.Text = $"RAM: {health.RamMb:0.0} MB";
             }
+            _ = PortraitView.RefreshHairstylePresetsAsync();
         }
         else
         {
@@ -174,6 +185,39 @@ public partial class MainWindow : Window
         }
 
         await historyInitTask;
+    }
+
+    private async void WorkspaceNav_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_isUiReady) return;
+        bool isArt = NavArtStudio.IsChecked == true;
+        bool isPygame = NavPygameRunner.IsChecked == true;
+        bool isPortrait = NavPortraitStudio.IsChecked == true;
+
+        // Collapse toolbar row cleanly when Pygame Runner or Portrait Studio fills the workspace
+        var toolbarRow = ((Grid)RootBorder.Child).RowDefinitions[1];
+        toolbarRow.Height = isArt ? new GridLength(46) : new GridLength(0);
+        ArtStudioToolbar.Visibility = isArt ? Visibility.Visible : Visibility.Collapsed;
+
+        PygameView.Visibility = isPygame ? Visibility.Visible : Visibility.Collapsed;
+        PortraitView.Visibility = isPortrait ? Visibility.Visible : Visibility.Collapsed;
+
+        if (isPygame && _engine.IsRunning)
+        {
+            await PygameView.EnsureSampleLoadedIfEmptyAsync();
+        }
+        if (isPortrait && _engine.IsRunning)
+        {
+            await PortraitView.RefreshHairstylePresetsAsync();
+        }
+    }
+
+    private async Task HandlePortraitSentToArtStudioAsync(string handoffPngPath)
+    {
+        NavArtStudio.IsChecked = true;
+        ModeStaticBtn.IsChecked = true;
+        await LoadSourceImageAsync(handoffPngPath, autoRenderStatic: true);
+        UpdateStatus("Imported retouched portrait into Art Studio", StatusBrush("StatusGood"));
     }
 
     private async Task InitializeHistoryQuietlyAsync()
@@ -193,6 +237,7 @@ public partial class MainWindow : Window
     {
         _renderCts?.Cancel();
         _historyQueryCts?.Cancel();
+        PygameView.StopPlaybackAndJobs();
         RevealPlayer.Stop();
         RevealPlayer.Source = null;
         _engine.Dispose();
@@ -808,6 +853,8 @@ public partial class MainWindow : Window
         if (FilterFav.IsChecked == true) return "favorites";
         if (FilterStatic.IsChecked == true) return "static";
         if (Filter3D.IsChecked == true) return "3d";
+        if (FilterPygame.IsChecked == true) return "pygame";
+        if (FilterPortrait.IsChecked == true) return "portrait";
         return "all";
     }
 
@@ -862,6 +909,24 @@ public partial class MainWindow : Window
 
     private async Task RestoreHistoryItemAsync(HistoryItem item)
     {
+        if (string.Equals(item.Mode, "Pygame Animation", StringComparison.OrdinalIgnoreCase))
+        {
+            NavPygameRunner.IsChecked = true;
+            PygameView.RestoreFromSnapshot(item.ParametersJson);
+            SetHistoryDrawerOpen(false);
+            OverlayStatusText.Text = $"Restored Pygame script: {item.Title}";
+            return;
+        }
+
+        if (string.Equals(item.Mode, "Portrait Retouch", StringComparison.OrdinalIgnoreCase))
+        {
+            NavPortraitStudio.IsChecked = true;
+            SetHistoryDrawerOpen(false);
+            await PortraitView.RestoreFromHistoryAsync(item);
+            OverlayStatusText.Text = $"Restored Portrait look: {item.Title}";
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(item.SourceImagePath) || !File.Exists(item.SourceImagePath))
         {
             MessageBox.Show(
@@ -873,6 +938,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        NavArtStudio.IsChecked = true;
         var snapshot = DeserializeSnapshot(item.ParametersJson);
         ApplySnapshot(snapshot, switchMode: true);
         SetHistoryDrawerOpen(false);

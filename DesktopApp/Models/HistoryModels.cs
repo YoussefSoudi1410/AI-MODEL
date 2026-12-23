@@ -27,6 +27,8 @@ public sealed class HistoryItem
         "pixel_art" => "Pixel Art",
         "particles" => "3D Particles",
         "code_tokens" => "3D Code Shader",
+        "pygame_animation" => "Pygame Video",
+        "portrait_retouch" => "Portrait Retouch",
         _ => StyleName
     };
 
@@ -38,10 +40,18 @@ public sealed class HistoryItem
         "pixel_art" => "#D97706",
         "particles" => "#0891B2",
         "code_tokens" => "#DB2777",
+        "pygame_animation" => "#16A34A",
+        "portrait_retouch" => "#E11D48",
         _ => "#475569"
     };
 
-    public string ModeShortLabel => Mode.StartsWith("3D", StringComparison.OrdinalIgnoreCase) ? "3D" : "STATIC";
+    public string ModeShortLabel => Mode switch
+    {
+        var m when m.StartsWith("3D", StringComparison.OrdinalIgnoreCase) => "3D",
+        var m when m.StartsWith("Pygame", StringComparison.OrdinalIgnoreCase) => "PYGAME",
+        var m when m.StartsWith("Portrait", StringComparison.OrdinalIgnoreCase) => "PORTRAIT",
+        _ => "STATIC"
+    };
 
     public string RenderTimeLabel =>
         RenderTimeMs >= 1000

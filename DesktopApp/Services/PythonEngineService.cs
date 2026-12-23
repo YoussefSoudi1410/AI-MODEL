@@ -173,6 +173,112 @@ public sealed class PythonEngineService : IDisposable
         await resp.Content.CopyToAsync(target, ct);
     }
 
+    // ------------------------------------------------------------------
+    // Pygame Runner API
+    // ------------------------------------------------------------------
+    public async Task<PygameSampleResponse> GetPygameSampleAsync(CancellationToken ct = default)
+    {
+        using var resp = await _http.GetAsync("/pygame/sample", ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<PygameSampleResponse>(cancellationToken: ct)
+               ?? throw new InvalidOperationException("Empty response from /pygame/sample.");
+    }
+
+    public async Task<PygameJobStatus> StartPygameRenderAsync(PygameRenderRequest req, CancellationToken ct = default)
+    {
+        using var resp = await _http.PostAsJsonAsync("/pygame/render", req, ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<PygameJobStatus>(cancellationToken: ct)
+               ?? throw new InvalidOperationException("Empty response from /pygame/render.");
+    }
+
+    public async Task<PygameJobStatus> GetPygameStatusAsync(string jobId, CancellationToken ct = default)
+    {
+        using var resp = await _http.GetAsync($"/pygame/status/{jobId}", ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<PygameJobStatus>(cancellationToken: ct)
+               ?? throw new InvalidOperationException("Empty response from /pygame/status.");
+    }
+
+    public async Task CancelPygameJobAsync(string jobId, CancellationToken ct = default)
+    {
+        try
+        {
+            using var resp = await _http.PostAsync($"/pygame/cancel/{jobId}", null, ct);
+        }
+        catch
+        {
+            // Ignore cancel errors if job already exited
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Portrait Studio API
+    // ------------------------------------------------------------------
+    public async Task<HairstyleListResponse> GetHairstylePresetsAsync(CancellationToken ct = default)
+    {
+        using var resp = await _http.GetAsync("/portrait/hairstyles", ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<HairstyleListResponse>(cancellationToken: ct)
+               ?? new HairstyleListResponse();
+    }
+
+    public async Task<PortraitAnalyzeResponse> AnalyzePortraitAsync(string filePath, CancellationToken ct = default)
+    {
+        using var form = new MultipartFormDataContent();
+        await using var fs = File.OpenRead(filePath);
+        using var fileContent = new StreamContent(fs);
+        form.Add(fileContent, "file", Path.GetFileName(filePath));
+
+        using var resp = await _http.PostAsync("/portrait/analyze", form, ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<PortraitAnalyzeResponse>(cancellationToken: ct)
+               ?? throw new InvalidOperationException("Empty response from /portrait/analyze.");
+    }
+
+    public async Task<PortraitRenderResponse> RenderPortraitAsync(PortraitRenderRequest req, CancellationToken ct = default)
+    {
+        using var resp = await _http.PostAsJsonAsync("/portrait/render", req, ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<PortraitRenderResponse>(cancellationToken: ct)
+               ?? throw new InvalidOperationException("Empty response from /portrait/render.");
+    }
+
+    public async Task<PortraitRenderResponse> ExportPortraitAsync(PortraitRenderRequest req, CancellationToken ct = default)
+    {
+        using var resp = await _http.PostAsJsonAsync("/portrait/export", req, ct);
+        await EnsureSuccessWithDetailAsync(resp, ct);
+        return await resp.Content.ReadFromJsonAsync<PortraitRenderResponse>(cancellationToken: ct)
+               ?? throw new InvalidOperationException("Empty response from /portrait/export.");
+    }
+
+    private static async Task EnsureSuccessWithDetailAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
+        if (resp.IsSuccessStatusCode) return;
+        string body = string.Empty;
+        try
+        {
+            body = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("detail", out var detail))
+            {
+                throw new InvalidOperationException(detail.GetString() ?? body);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fallback to raw HTTP error
+        }
+        throw new InvalidOperationException(
+            string.IsNullOrWhiteSpace(body)
+                ? $"HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})"
+                : $"HTTP {(int)resp.StatusCode}: {body}");
+    }
+
     public async Task ClearCacheAsync()
     {
         try

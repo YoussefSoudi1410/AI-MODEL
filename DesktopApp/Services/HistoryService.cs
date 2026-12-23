@@ -263,6 +263,16 @@ public sealed class HistoryService
                 sql.Append(" AND mode = $mode_3d");
                 cmd.Parameters.AddWithValue("$mode_3d", "3D Animated Reveal");
             }
+            else if (category == "pygame")
+            {
+                sql.Append(" AND mode = $mode_pygame");
+                cmd.Parameters.AddWithValue("$mode_pygame", "Pygame Animation");
+            }
+            else if (category == "portrait")
+            {
+                sql.Append(" AND mode = $mode_portrait");
+                cmd.Parameters.AddWithValue("$mode_portrait", "Portrait Retouch");
+            }
 
             if (!string.IsNullOrWhiteSpace(filter.StyleFilter) &&
                 !string.Equals(filter.StyleFilter, "all", StringComparison.OrdinalIgnoreCase))

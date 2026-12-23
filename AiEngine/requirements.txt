@@ -12,7 +12,14 @@ onnxruntime>=1.20.0
 imageio>=2.36.0
 imageio-ffmpeg>=0.5.1
 
+# Pygame Runner (تحويل سكربتات Pygame إلى فيديو MP4 / GIF)
+pygame>=2.6.0
+
+# Portrait Studio (تحليل ملامح الوجه والقزحية والأقنعة محلياً على CPU)
+mediapipe>=0.10.20
+
 # ملاحظة لـ Python 3.13:
-# تم إيقاف rembg هنا لأنه يعتمد على numba/llvmlite التي قد تفشل في التثبيت على 3.13 بدون أدوات بناء C++.
-# بدلاً منه يعمل IS-Net و Depth Anything V2 مباشرة عبر onnxruntime (حمّلهما عبر: python download_models.py --isnet --depth).
-# إذا أردت تثبيت rembg لاحقاً اختيارياً: pip install rembg
+# - تم إيقاف rembg هنا لأنه يعتمد على numba/llvmlite التي قد تفشل على 3.13 بدون أدوات بناء C++.
+#   بدلاً منه يعمل IS-Net و Depth Anything V2 مباشرة عبر onnxruntime (python download_models.py --isnet --depth).
+# - إذا لم تتوفر عجلة (wheel) جاهزة لـ mediapipe على Python 3.13، سيواصل Portrait Studio العمل تلقائياً
+#   بوضع OpenCV Fallback المدمج مع رسالة توضيحية داخل الواجهة (أو يمكن استخدام بيئة Python 3.11/3.12 لميزات MediaPipe الكاملة).
