@@ -14,4 +14,8 @@
     <Description>100% Local Native Windows Generative Art &amp; 3D Point Cloud Studio</Description>
   </PropertyGroup>
 
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
+  </ItemGroup>
+
 </Project>

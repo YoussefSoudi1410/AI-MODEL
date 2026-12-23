@@ -3,10 +3,10 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="Generative Art Studio"
-        Width="1360"
-        Height="840"
-        MinWidth="1060"
-        MinHeight="680"
+        Width="1280"
+        Height="760"
+        MinWidth="960"
+        MinHeight="600"
         Background="{StaticResource BgBase}"
         WindowStyle="None"
         ResizeMode="CanResize"
@@ -15,17 +15,119 @@
         DragOver="Window_DragOver"
         Drop="Window_Drop"
         KeyDown="Window_KeyDown"
+        StateChanged="Window_StateChanged"
         Loaded="Window_Loaded"
         Closing="Window_Closing">
 
     <shell:WindowChrome.WindowChrome>
         <shell:WindowChrome CaptionHeight="34"
                             CornerRadius="0"
-                            GlassFrameThickness="1"
+                            GlassFrameThickness="0"
                             ResizeBorderThickness="6"/>
     </shell:WindowChrome.WindowChrome>
 
-    <Border BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" Background="{StaticResource BgBase}">
+    <Window.Resources>
+        <!-- Compact action button for History cards -->
+        <Style x:Key="CardActionBtn" TargetType="Button">
+            <Setter Property="Background" Value="{StaticResource BgBase}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="7,3"/>
+            <Setter Property="FontSize" Value="10.5"/>
+            <Setter Property="FontWeight" Value="Medium"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource BgHover}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource BorderStrong}"/>
+                    <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Primary mini button for History Restore -->
+        <Style x:Key="CardRestoreBtn" TargetType="Button" BasedOn="{StaticResource CardActionBtn}">
+            <Setter Property="Background" Value="{StaticResource AccentCobalt}"/>
+            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="BorderBrush" Value="{StaticResource AccentCobalt}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{StaticResource AccentCobaltHover}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource AccentCobaltHover}"/>
+                    <Setter Property="Foreground" Value="White"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Subtle danger mini button -->
+        <Style x:Key="CardDangerBtn" TargetType="Button" BasedOn="{StaticResource CardActionBtn}">
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Foreground" Value="#FCA5A5"/>
+                    <Setter Property="BorderBrush" Value="#7F1D1D"/>
+                    <Setter Property="Background" Value="#2A1215"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- History Filter Pill Tab -->
+        <Style x:Key="HistoryFilterTab" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentCobalt}"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border x:Name="RootBorder"
+            BorderBrush="{StaticResource BorderSubtle}"
+            BorderThickness="1"
+            Background="{StaticResource BgBase}">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="34"/>   <!-- Custom Titlebar -->
@@ -53,8 +155,14 @@
 
             <!-- 2. COMPACT TOOLBAR -->
             <Border Grid.Row="1" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="12,0">
-                <DockPanel LastChildFill="False">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource PrimaryButton}" Content="Open Image (Ctrl+O)" Click="OpenImage_Click" Margin="0,0,10,0"/>
                         <Border Background="{StaticResource BgBase}" CornerRadius="6" Padding="3" Margin="0,0,12,0">
                             <StackPanel Orientation="Horizontal">
@@ -62,18 +170,31 @@
                                 <RadioButton x:Name="Mode3DBtn" Style="{StaticResource ModeToggle}" Content="3D Animated Reveal" Checked="Mode_Changed"/>
                             </StackPanel>
                         </Border>
-                        <TextBlock x:Name="ActiveFileLabel" Text="Drop any PNG / JPG / WebP onto canvas" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
                     </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Right">
+                    <TextBlock x:Name="ActiveFileLabel"
+                               Grid.Column="1"
+                               Text="Drop any PNG / JPG / WebP onto canvas"
+                               FontSize="12"
+                               Foreground="{StaticResource TextSecondary}"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,12,0"/>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnToggleHistory"
+                                Style="{StaticResource SecondaryButton}"
+                                Content="History (Ctrl+H)"
+                                Click="ToggleHistory_Click"
+                                Margin="0,0,8,0"/>
                         <Button x:Name="BtnExportPng" Style="{StaticResource SecondaryButton}" Content="Export PNG" Click="ExportPng_Click" IsEnabled="False" Margin="0,0,6,0"/>
                         <Button x:Name="BtnExportSvg" Style="{StaticResource SecondaryButton}" Content="Export SVG" Click="ExportSvg_Click" IsEnabled="False" Margin="0,0,6,0"/>
                         <Button x:Name="BtnExportVideo" Style="{StaticResource PrimaryButton}" Content="Export MP4 / GIF" Click="ExportVideo_Click" IsEnabled="False" Visibility="Collapsed"/>
                     </StackPanel>
-                </DockPanel>
+                </Grid>
             </Border>
 
-            <!-- 3. MAIN WORKSPACE (LEFT PREVIEW | CENTER CANVAS/PLAYER | RIGHT INSPECTOR) -->
+            <!-- 3. MAIN WORKSPACE (LEFT PREVIEW | CENTER CANVAS/PLAYER | RIGHT INSPECTOR + HISTORY DRAWER) -->
             <Grid Grid.Row="2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="220"/>
@@ -81,32 +202,34 @@
                     <ColumnDefinition Width="310"/>
                 </Grid.ColumnDefinitions>
 
-                <!-- LEFT: Source & Cached Vision Maps -->
-                <Border Grid.Column="0" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,0" Padding="12">
-                    <StackPanel>
-                        <TextBlock Text="VISION CACHE (ONNX CPU)" Style="{StaticResource SectionHeading}" Margin="0,0,0,8"/>
+                <!-- LEFT: Source & Cached Vision Maps (Scrollable for 1366x768 screens) -->
+                <Border Grid.Column="0" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,1,0">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="12">
+                        <StackPanel Margin="0,0,4,0">
+                            <TextBlock Text="VISION CACHE (ONNX CPU)" Style="{StaticResource SectionHeading}" Margin="0,0,0,8"/>
 
-                        <CheckBox x:Name="ChkRemoveBg" Content="Remove Background" IsChecked="True" Checked="VisionOption_Changed" Unchecked="VisionOption_Changed"/>
-                        <CheckBox x:Name="ChkUseDepth" Content="Use Depth Map (Z-Axis)" IsChecked="True" Checked="VisionOption_Changed" Unchecked="VisionOption_Changed"/>
-                        <CheckBox x:Name="ChkUseEdges" Content="Edge Contour Lock" IsChecked="True" Checked="VisionOption_Changed" Unchecked="VisionOption_Changed"/>
+                            <CheckBox x:Name="ChkRemoveBg" Content="Remove Background" IsChecked="True" Checked="VisionOption_Changed" Unchecked="VisionOption_Changed"/>
+                            <CheckBox x:Name="ChkUseDepth" Content="Use Depth Map (Z-Axis)" IsChecked="True" Checked="VisionOption_Changed" Unchecked="VisionOption_Changed"/>
+                            <CheckBox x:Name="ChkUseEdges" Content="Edge Contour Lock" IsChecked="True" Checked="VisionOption_Changed" Unchecked="VisionOption_Changed"/>
 
-                        <Button Style="{StaticResource SecondaryButton}" Content="Re-analyze Vision Maps" Click="Reanalyze_Click" Margin="0,8,0,14"/>
+                            <Button Style="{StaticResource SecondaryButton}" Content="Re-analyze Vision Maps" Click="Reanalyze_Click" Margin="0,8,0,12"/>
 
-                        <TextBlock Text="MASK PREVIEW" Style="{StaticResource SectionHeading}"/>
-                        <Border Height="110" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
-                            <Image x:Name="MaskPreviewImg" Stretch="Uniform"/>
-                        </Border>
+                            <TextBlock Text="MASK PREVIEW" Style="{StaticResource SectionHeading}"/>
+                            <Border Height="102" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
+                                <Image x:Name="MaskPreviewImg" Stretch="Uniform"/>
+                            </Border>
 
-                        <TextBlock Text="DEPTH MAP PREVIEW" Style="{StaticResource SectionHeading}"/>
-                        <Border Height="110" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
-                            <Image x:Name="DepthPreviewImg" Stretch="Uniform"/>
-                        </Border>
+                            <TextBlock Text="DEPTH MAP PREVIEW" Style="{StaticResource SectionHeading}"/>
+                            <Border Height="102" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
+                                <Image x:Name="DepthPreviewImg" Stretch="Uniform"/>
+                            </Border>
 
-                        <TextBlock Text="EDGE MAP PREVIEW" Style="{StaticResource SectionHeading}"/>
-                        <Border Height="110" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6">
-                            <Image x:Name="EdgePreviewImg" Stretch="Uniform"/>
-                        </Border>
-                    </StackPanel>
+                            <TextBlock Text="EDGE MAP PREVIEW" Style="{StaticResource SectionHeading}"/>
+                            <Border Height="102" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Margin="0,0,0,6">
+                                <Image x:Name="EdgePreviewImg" Stretch="Uniform"/>
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
                 </Border>
 
                 <!-- CENTER: Interactive Before/After Canvas & 3D Video Player -->
@@ -122,7 +245,7 @@
                             <RadioButton x:Name="ViewSplit" Style="{StaticResource ModeToggle}" Content="Before / After" IsChecked="True" Padding="10,4" Checked="ViewTab_Changed"/>
                             <RadioButton x:Name="ViewResult" Style="{StaticResource ModeToggle}" Content="Generated" Padding="10,4" Checked="ViewTab_Changed"/>
                             <RadioButton x:Name="ViewOriginal" Style="{StaticResource ModeToggle}" Content="Original" Padding="10,4" Checked="ViewTab_Changed"/>
-                            <TextBlock x:Name="OverlayStatusText" Text="" FontSize="11" Foreground="{StaticResource AccentCobaltHover}" VerticalAlignment="Center" Margin="16,0,0,0"/>
+                            <TextBlock x:Name="OverlayStatusText" Text="" FontSize="11" Foreground="{StaticResource AccentCobaltHover}" VerticalAlignment="Center" Margin="16,0,0,0" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
                     </Border>
 
@@ -130,9 +253,9 @@
                     <Grid Grid.Row="1" Margin="16" ClipToBounds="True">
                         <!-- Empty State Drop Zone -->
                         <Border x:Name="DropHintPanel" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderStrong}" BorderThickness="1" CornerRadius="10">
-                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="20">
                                 <TextBlock Text="Drop an image here or press Ctrl+O" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                                <TextBlock Text="100% local processing via Python ONNX Runtime CPU + OpenCV" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,6,0,14" HorizontalAlignment="Center"/>
+                                <TextBlock Text="100% local processing via Python ONNX Runtime CPU + OpenCV" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,6,0,14" HorizontalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center"/>
                                 <Button Style="{StaticResource PrimaryButton}" Content="Browse Image..." Click="OpenImage_Click" Width="150"/>
                             </StackPanel>
                         </Border>
@@ -181,7 +304,7 @@
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
-                        <!-- Inner compact panel scroll only if display height is tight -->
+                        <!-- Inner compact panel scroll so Render Preview button stays pinned on 1366x768 -->
                         <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel Margin="0,0,6,0">
                                 <!-- STATIC CONTROLS -->
@@ -323,8 +446,241 @@
                             </StackPanel>
                         </ScrollViewer>
 
-                        <!-- Action Button -->
+                        <!-- Action Button (Pinned at bottom) -->
                         <Button x:Name="BtnRender" Grid.Row="1" Style="{StaticResource PrimaryButton}" Content="Render Preview (Ctrl+R)" Height="38" Margin="0,12,0,0" Click="Render_Click"/>
+                    </Grid>
+                </Border>
+
+                <!-- COLLAPSIBLE SQLITE HISTORY DRAWER OVERLAY -->
+                <Border x:Name="HistoryDrawer"
+                        Grid.ColumnSpan="3"
+                        Width="360"
+                        HorizontalAlignment="Right"
+                        Panel.ZIndex="20"
+                        Background="#11141A"
+                        BorderBrush="#2A3142"
+                        BorderThickness="1,0,0,0"
+                        Visibility="Collapsed">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="24" ShadowDepth="0" Opacity="0.55" Color="#000000"/>
+                    </Border.Effect>
+
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- Drawer Header -->
+                        <Border Grid.Row="0" Background="{StaticResource BgDeep}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="12,10">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <DockPanel Grid.Row="0" LastChildFill="False">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
+                                        <TextBlock Text="RENDER HISTORY" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                                        <TextBlock x:Name="HistoryCountLabel" Text=" (0)" FontSize="11" Foreground="{StaticResource TextMuted}"/>
+                                    </StackPanel>
+
+                                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                                        <Button Style="{StaticResource CardDangerBtn}"
+                                                Content="Clear"
+                                                ToolTip="Delete all non-favorite history entries"
+                                                Click="HistoryClear_Click"
+                                                Margin="0,0,6,0"/>
+                                        <Button Style="{StaticResource CardActionBtn}"
+                                                Content="✕"
+                                                Width="24"
+                                                Padding="0,2"
+                                                ToolTip="Close History (Ctrl+H)"
+                                                Click="ToggleHistory_Click"/>
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <CheckBox x:Name="ChkAutoSaveHistory"
+                                          Grid.Row="1"
+                                          Content="Auto-save renders &amp; exports to SQLite"
+                                          IsChecked="True"
+                                          FontSize="11"
+                                          Foreground="{StaticResource TextSecondary}"
+                                          Margin="0,6,0,0"/>
+                            </Grid>
+                        </Border>
+
+                        <!-- Search & Filter Controls -->
+                        <Border Grid.Row="1" Background="{StaticResource BgPanel}" BorderBrush="{StaticResource BorderSubtle}" BorderThickness="0,0,0,1" Padding="12,10">
+                            <StackPanel>
+                                <Grid>
+                                    <TextBox x:Name="TxtHistorySearch" TextChanged="HistoryFilter_Changed" Padding="8,5"/>
+                                    <TextBlock Text="Search title, style, theme..."
+                                               FontSize="11.5"
+                                               Foreground="{StaticResource TextMuted}"
+                                               Margin="10,0,8,0"
+                                               VerticalAlignment="Center"
+                                               IsHitTestVisible="False">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Text, ElementName=TxtHistorySearch}" Value="">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+
+                                <Border Background="{StaticResource BgBase}" CornerRadius="5" Padding="2" Margin="0,8,0,8">
+                                    <UniformGrid Columns="4">
+                                        <RadioButton x:Name="FilterAll" GroupName="HistoryCat" Style="{StaticResource HistoryFilterTab}" Content="All" IsChecked="True" Checked="HistoryCategory_Changed"/>
+                                        <RadioButton x:Name="FilterFav" GroupName="HistoryCat" Style="{StaticResource HistoryFilterTab}" Content="★ Fav" Checked="HistoryCategory_Changed"/>
+                                        <RadioButton x:Name="FilterStatic" GroupName="HistoryCat" Style="{StaticResource HistoryFilterTab}" Content="Static" Checked="HistoryCategory_Changed"/>
+                                        <RadioButton x:Name="Filter3D" GroupName="HistoryCat" Style="{StaticResource HistoryFilterTab}" Content="3D" Checked="HistoryCategory_Changed"/>
+                                    </UniformGrid>
+                                </Border>
+
+                                <ComboBox x:Name="CmbHistoryStyleFilter" SelectionChanged="HistoryFilter_Changed">
+                                    <ComboBoxItem Tag="all" Content="All Styles" IsSelected="True"/>
+                                    <ComboBoxItem Tag="flow_field" Content="Flow Field"/>
+                                    <ComboBoxItem Tag="voronoi_stipple" Content="Voronoi Stipple"/>
+                                    <ComboBoxItem Tag="ascii_art" Content="ASCII / Code"/>
+                                    <ComboBoxItem Tag="pixel_art" Content="Pixel Art"/>
+                                    <ComboBoxItem Tag="particles" Content="3D Particles"/>
+                                    <ComboBoxItem Tag="code_tokens" Content="3D Code Shader"/>
+                                </ComboBox>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- History Cards List -->
+                        <Grid Grid.Row="2" Background="{StaticResource BgBase}">
+                            <TextBlock x:Name="HistoryEmptyState"
+                                       Text="No saved renders yet.&#x0a;Run a render to automatically store it here."
+                                       FontSize="12"
+                                       Foreground="{StaticResource TextMuted}"
+                                       TextAlignment="Center"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center"
+                                       Margin="24"
+                                       Visibility="Collapsed"/>
+
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="10">
+                                <ItemsControl x:Name="HistoryList">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{StaticResource BgCard}"
+                                                    BorderBrush="{StaticResource BorderSubtle}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="7"
+                                                    Padding="8"
+                                                    Margin="0,0,0,8">
+                                                <Grid>
+                                                    <Grid.RowDefinitions>
+                                                        <RowDefinition Height="Auto"/>
+                                                        <RowDefinition Height="Auto"/>
+                                                    </Grid.RowDefinitions>
+
+                                                    <!-- Main Clickable Card Header (Thumbnail + Metadata + Star) -->
+                                                    <Grid Grid.Row="0" Cursor="Hand" Tag="{Binding}" MouseLeftButtonUp="HistoryCard_MouseLeftButtonUp">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="58"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+
+                                                        <!-- Thumbnail -->
+                                                        <Border Grid.Column="0"
+                                                                Width="58"
+                                                                Height="58"
+                                                                CornerRadius="5"
+                                                                Background="{StaticResource BgDeep}"
+                                                                BorderBrush="{StaticResource BorderSubtle}"
+                                                                BorderThickness="1"
+                                                                ClipToBounds="True">
+                                                            <Image Source="{Binding ThumbnailImage}" Stretch="UniformToFill"/>
+                                                        </Border>
+
+                                                        <!-- Info -->
+                                                        <StackPanel Grid.Column="1" Margin="9,0,6,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Title}"
+                                                                       FontSize="12"
+                                                                       FontWeight="SemiBold"
+                                                                       Foreground="{StaticResource TextPrimary}"
+                                                                       TextTrimming="CharacterEllipsis"/>
+
+                                                            <StackPanel Orientation="Horizontal" Margin="0,4,0,3">
+                                                                <Border Background="{Binding StyleBadgeColor}" CornerRadius="3" Padding="5,1" Margin="0,0,5,0">
+                                                                    <TextBlock Text="{Binding StyleDisplayName}" FontSize="9.5" FontWeight="SemiBold" Foreground="White"/>
+                                                                </Border>
+                                                                <Border Background="{StaticResource BgHover}" CornerRadius="3" Padding="4,1">
+                                                                    <TextBlock Text="{Binding ModeShortLabel}" FontSize="9" Foreground="{StaticResource TextSecondary}"/>
+                                                                </Border>
+                                                            </StackPanel>
+
+                                                            <TextBlock FontSize="10" Foreground="{StaticResource TextMuted}">
+                                                                <Run Text="{Binding RelativeTime, Mode=OneWay}"/>
+                                                                <Run Text="  ·  "/>
+                                                                <Run Text="{Binding RenderTimeLabel, Mode=OneWay}"/>
+                                                            </TextBlock>
+                                                        </StackPanel>
+
+                                                        <!-- Favorite Star Toggle -->
+                                                        <Button Grid.Column="2"
+                                                                Tag="{Binding}"
+                                                                Click="HistoryStar_Click"
+                                                                ToolTip="Pin to Favorites"
+                                                                VerticalAlignment="Top"
+                                                                Background="Transparent"
+                                                                BorderThickness="0"
+                                                                Cursor="Hand"
+                                                                Padding="4,0">
+                                                            <TextBlock Text="{Binding FavoriteGlyph}"
+                                                                       Foreground="{Binding FavoriteBrushHex}"
+                                                                       FontSize="15"/>
+                                                        </Button>
+                                                    </Grid>
+
+                                                    <!-- Quick Action Row -->
+                                                    <DockPanel Grid.Row="1" Margin="0,8,0,0" LastChildFill="False">
+                                                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                                                            <Button Style="{StaticResource CardRestoreBtn}"
+                                                                    Content="Restore"
+                                                                    Tag="{Binding}"
+                                                                    Click="HistoryRestore_Click"
+                                                                    ToolTip="Load original image, restore all settings, and render"
+                                                                    Margin="0,0,5,0"/>
+                                                            <Button Style="{StaticResource CardActionBtn}"
+                                                                    Content="Apply Style"
+                                                                    Tag="{Binding}"
+                                                                    Click="HistoryApplyStyle_Click"
+                                                                    ToolTip="Apply saved style &amp; parameters to currently open image"/>
+                                                        </StackPanel>
+
+                                                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                                                            <Button Style="{StaticResource CardActionBtn}"
+                                                                    Content="Folder"
+                                                                    Tag="{Binding}"
+                                                                    Click="HistoryOpenFolder_Click"
+                                                                    ToolTip="Open file location in Explorer"
+                                                                    Margin="0,0,4,0"/>
+                                                            <Button Style="{StaticResource CardDangerBtn}"
+                                                                    Content="Delete"
+                                                                    Tag="{Binding}"
+                                                                    Click="HistoryDelete_Click"
+                                                                    ToolTip="Delete entry and thumbnail"/>
+                                                        </StackPanel>
+                                                    </DockPanel>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </Grid>
                     </Grid>
                 </Border>
             </Grid>
